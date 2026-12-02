@@ -25,7 +25,7 @@ import { join } from 'node:path'
 
 const VERSIONED = ['package.json', 'server.json', 'lhm.plugin.json', '.cursor-plugin/plugin.json']
 const TOOLS_DIR = 'apps/web/server/mcp/tools'
-const KIND_LABEL = { whatsapp: 'WhatsApp', telegram: 'Telegram', imap: 'Email', postgres: 'PostgreSQL' }
+const KIND_LABEL = { whatsapp: 'WhatsApp', telegram: 'Telegram', imap: 'Email', imessage: 'iMessage', postgres: 'PostgreSQL' }
 
 // The first "version" key in each file is its top-level one: none of the three
 // nests another. Replaced in the text so the files keep their formatting.

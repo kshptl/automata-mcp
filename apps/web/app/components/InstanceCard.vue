@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { DatabaseIcon, MailIcon, MessageCircleIcon, SendIcon } from '@lucide/vue'
+import { AppleIcon, DatabaseIcon, MailIcon, MessageCircleIcon, SendIcon } from '@lucide/vue'
 import { assertNever } from '#shared/connection'
 
 /**
@@ -22,6 +22,7 @@ const layout = computed<'target' | 'messaging'>(() => {
   switch (kind) {
     case 'postgres':
     case 'imap':
+    case 'imessage':
       return 'target'
     case 'whatsapp':
     case 'telegram':
@@ -42,12 +43,15 @@ const kindIcon = computed(() => {
       return SendIcon
     case 'imap':
       return MailIcon
+    case 'imessage':
+      return AppleIcon
     default:
       return assertNever(kind, 'connection kind')
   }
 })
 
 const secondary = computed(() => {
+  if (props.instance.kind === 'imessage') return 'Messages on Mac'
   if (layout.value === 'target') return props.instance.target || 'No credentials stored'
   return props.instance.profileName || props.instance.number || 'Not paired yet'
 })
@@ -72,7 +76,7 @@ const secondary = computed(() => {
       </CardHeader>
       <CardContent>
         <p v-if="layout === 'target'" class="truncate text-sm text-muted-foreground">
-          {{ instance.detail || (instance.kind === 'imap' ? 'IMAP mailbox' : 'PostgreSQL') }}
+          {{ instance.detail || (instance.kind === 'imap' ? 'IMAP mailbox' : instance.kind === 'imessage' ? 'Read-only iMessage' : 'PostgreSQL') }}
         </p>
         <p v-else-if="instance.stats" class="text-sm text-muted-foreground tabular-nums">
           {{ instance.stats.messages }} messages · {{ instance.stats.chats }} chats

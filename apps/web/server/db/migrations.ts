@@ -839,4 +839,34 @@ export const APP_MIGRATIONS: AppMigration[] = [
       ALTER TABLE app.instances ADD COLUMN socket_dead_seen_at timestamptz;
     `,
   },
+  {
+    name: '0025_imap_microsoft_oauth',
+    sql: /* sql */ `
+      -- IMAP connections signed in with Microsoft (Outlook.com, Microsoft 365)
+      -- rather than a password: Microsoft accepts only XOAUTH2 over IMAP.
+      -- 'password' for every existing row. The refresh token is a secret like
+      -- imap_password: plain, never projected. The access token is cached here
+      -- so every replica and restart does not refresh on first use; it is
+      -- renewed by microsoft-oauth.ts a few minutes before it expires.
+      ALTER TABLE app.instances
+        ADD COLUMN imap_auth text NOT NULL DEFAULT 'password'
+          CHECK (imap_auth IN ('password', 'microsoft')),
+        ADD COLUMN imap_oauth_refresh_token text NOT NULL DEFAULT '',
+        ADD COLUMN imap_oauth_access_token  text NOT NULL DEFAULT '',
+        ADD COLUMN imap_oauth_expires_at    timestamptz;
+    `,
+  },
+  {
+    name: '0028_imessage',
+    sql: /* sql */ `
+      ALTER TABLE app.instances DROP CONSTRAINT instances_kind_check;
+      ALTER TABLE app.instances ADD CONSTRAINT instances_kind_check
+        CHECK (kind IN ('whatsapp', 'postgres', 'telegram', 'imap', 'imessage'));
+      ALTER TABLE app.instances ADD COLUMN imessage_source_id text;
+      ALTER TABLE app.instances ADD CONSTRAINT instances_imessage_source_check
+        CHECK ((kind = 'imessage') = (imessage_source_id IS NOT NULL));
+      CREATE UNIQUE INDEX instances_imessage_source_key
+        ON app.instances (imessage_source_id) WHERE kind = 'imessage';
+    `,
+  },
 ]

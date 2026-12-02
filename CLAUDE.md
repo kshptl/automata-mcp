@@ -688,7 +688,9 @@ Rules easy to undo:
 - **Flag refresh writes only changed rows** (`IS DISTINCT FROM`); `flagList()` sorts, since the array comparison is order-sensitive — unsorted = every row rewritten every run.
 - Tool result with `content: [...]` passes through toolkit's `normalizeToolResult` untouched — how attachments return `image` / `resource` blocks. Never return plain object with array `content` key from other tools.
 
-Not alertable yet (`alertableKind` → `undefined`); `auth_failed` is the signal that would drive it. OAuth (Gmail/Microsoft XOAUTH2) not supported.
+Not alertable yet (`alertableKind` → `undefined`); `auth_failed` is the signal that would drive it.
+
+**Microsoft XOAUTH2 (`imap_auth = 'microsoft'`, migration `0025`).** `microsoft-oauth.ts` = only file talking to Microsoft identity: auth code + PKCE, pending sign-in in `automata_ms_oauth` cookie (path `/api/oauth/microsoft`, 10 min) bound to state **and** session user; callback re-runs the start route's authorization (admin + `assertCanAdd` for create, `requireManagedInstanceOfKind` for update). `ImapTarget` carries `password` **or** `accessToken()` (called per connect, so a rebuilt cached client gets a fresh token); `microsoftAccessToken` single-flights refresh per connection, re-reads the row, writes rotated refresh token back. `invalid_grant` → `authenticationFailed` (sync stops like a refused password); other refresh failures → code `oauth`, retried — never an H3 error, which the sync reads as `host_refused`. Host fixed `outlook.office365.com:993` (still through `assertPublicTarget`). `imap_oauth_*` = secrets like `imap_password`. Gmail OAuth not supported.
 
 ## The app database
 

@@ -18,7 +18,10 @@ export default defineKindTool({
     'Send a plain-text Telegram message from the connected account, to a `chatId` from '
     + 'list-telegram-chats or to a `username` (a public @username or t.me link; a phone '
     + 'number works only where that person\'s privacy settings allow it). Pass exactly one '
-    + 'of the two. The text is sent exactly as written — formatting marks such as ** are '
+    + 'of the two. To reply, set replyToMessageId to the original message’s numeric id from '
+    + 'read-telegram-messages or search-telegram-messages and use that message’s chatId. '
+    + 'The tool checks that the reply target still exists in the destination chat before sending. '
+    + 'The text is sent exactly as written — formatting marks such as ** are '
     + 'not interpreted. The account must be in the `open` state; check with '
     + 'get-telegram-status first. Messages cannot be unsent from here. The account owner '
     + 'may have set a disclaimer line that is appended to every message automatically (and '
@@ -36,8 +39,10 @@ export default defineKindTool({
     username: z.string().min(1).max(64).optional()
       .describe('Instead of chatId: a public @username, a t.me link, or a phone number'),
     text: z.string().min(1).max(TELEGRAM_MAX_TEXT).describe('Message text, sent exactly as written (Telegram\'s limit is 4096 characters)'),
+    replyToMessageId: z.number().int().positive().max(2_147_483_647).optional()
+      .describe('Numeric id of the message in the destination chat to reply to. Omit to send a standalone message.'),
   },
-  handler: async ({ chatId, username, text }) => {
+  handler: async ({ chatId, username, text, replyToMessageId }) => {
     const { scope, sendDisclaimer } = useMcpAuth()
 
     if (Boolean(chatId) === Boolean(username)) {
@@ -74,7 +79,7 @@ export default defineKindTool({
     assertChatAllowed(scope, target)
 
     try {
-      const result = await bridge.send(target, body)
+      const result = await bridge.send(target, body, replyToMessageId)
       return sendDisclaimer ? { ...result, disclaimerAppended: sendDisclaimer } : result
     }
     catch (error) {

@@ -112,6 +112,11 @@ export function describeState(
           return { label: 'Unknown', variant: 'destructive', hint: 'Could not reach the Telegram bridge for this account.' }
       }
 
+    case 'imessage':
+      return state === 'open'
+        ? { label: 'Available', variant: 'default', hint: 'The Mac can read Messages.' }
+        : { label: 'Unavailable', variant: 'outline', hint: 'Check that the Mac is reachable and has Messages access.' }
+
     // The sync's last outcome, not a live login — see `getImapHealth`.
     case 'imap':
       switch (state) {

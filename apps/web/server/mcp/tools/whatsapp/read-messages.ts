@@ -28,6 +28,7 @@ import type { LidLinks } from '~~/server/utils/whatsapp-identity'
 export default defineKindTool({
   name: 'read-messages',
   kind: 'whatsapp',
+  expensive: args => args.includeMedia === true,
   title: 'Read WhatsApp messages',
   description:
     'Read one page of messages from one WhatsApp conversation, newest first. '
@@ -68,7 +69,9 @@ export default defineKindTool({
     + '\'encrypted-edit\'`: the current wording of that message is unknown '
     + 'here, so report it as unknown rather than treating the earlier version '
     + 'as final. To find a message by what it says, prefer search-messages when '
-    + 'this connector offers it.',
+    + 'this connector offers it. Set includeMedia to return photos, files and structured '
+    + 'message details. If nextMediaOffset is present, repeat the same page and window '
+    + 'with mediaOffset set to that value before moving to the next page.',
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
@@ -81,6 +84,8 @@ export default defineKindTool({
     page: z.number().int().min(1).default(1).describe('1-based page of `limit` messages, counting back from the newest. Walk this up while `hasMore` is true.'),
     since: z.string().optional().describe('Only messages at or after this date, e.g. 2024-03-01 or 2024-03-01T12:00:00Z'),
     until: z.string().optional().describe('Only messages at or before this date. Pass back the `window.until` from a previous page when paging a range.'),
+    includeMedia: z.boolean().default(false).describe('Include downloadable media and structured message details'),
+    mediaOffset: z.number().int().min(0).max(200).default(0).describe('nextMediaOffset from the previous response for this page'),
     includeReactions: z.boolean().default(false).describe(
       'Include reaction messages. Each reaction is its own record — an id, an '
       + 'author, a timestamp and an emoji — so in an active group they are a '
@@ -89,7 +94,7 @@ export default defineKindTool({
       + 'reacted is the question.',
     ),
   },
-  handler: async ({ jid, limit, page, since, until, includeReactions }) => {
+  handler: async ({ jid, limit, page, since, until, includeReactions, includeMedia, mediaOffset }) => {
     const { instance, scope } = useMcpAuth()
 
     // Asserts `jid` itself first, exactly as before; a linked partner is added
@@ -109,7 +114,7 @@ export default defineKindTool({
       // there is no `since`: putting a `messageTimestamp` predicate on an
       // ordinary unfiltered read would hit a table Evolution indexes by
       // instance and nothing else.
-      until: toIsoDate(until, 'until') ?? (since ? new Date().toISOString() : undefined),
+      until: toIsoDate(until, 'until') ?? (since || includeMedia ? new Date().toISOString() : undefined),
     }
 
     // `includeReactions` is passed alongside `range` rather than folded into it:
@@ -139,7 +144,7 @@ export default defineKindTool({
       partialHistory && !hasMore ? RECENT_HISTORY_NOTE : undefined,
     ].filter((note): note is string => Boolean(note))
 
-    return {
+    const result = {
       jid,
       ...identity.fields,
       page,
@@ -175,6 +180,11 @@ export default defineKindTool({
       ...(!includeReactions && { reactionsExcluded: true }),
       messages,
     }
+    return includeMedia
+      ? withWhatsAppContent(result, messages.flatMap(message => message.id && message.messageJid && message.type !== 'conversation'
+        ? [{ jid: message.messageJid, id: message.id }]
+        : []), mediaOffset)
+      : result
   },
 })
 

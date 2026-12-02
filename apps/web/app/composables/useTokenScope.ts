@@ -106,6 +106,7 @@ export function describeScope(scope: TokenScope, kind: InstanceKind): string {
       break
     case 'whatsapp':
     case 'telegram':
+    case 'imessage':
       dataOpen = scope.all_chats
       data = scope.all_chats ? 'All chats' : plural(scope.chat_jids.length, 'chat')
       break
@@ -140,6 +141,7 @@ function sendToolOf(kind: InstanceKind): string | undefined {
       return 'send-telegram-message'
     case 'postgres':
     case 'imap':
+    case 'imessage':
       return undefined
     default:
       return assertNever(kind, 'connection kind')

@@ -4,6 +4,7 @@ import { rememberBounded } from './lookup-cache'
 import type { AppInstance } from './app-db'
 import type { EvolutionInstanceRecord } from './evolution-db'
 import type { ImapSecurity, ImapTarget } from './imap-client'
+import type { MicrosoftTokens } from './microsoft-oauth'
 import type { HostedEvent } from './hosted-events'
 import type { Actor } from './org'
 import type { ConnectionState } from '#shared/connection'
@@ -102,6 +103,8 @@ export interface PublicInstance {
    * `reapUnpairedConnections` will delete it. Absent once paired, for good.
    */
   unpairedRemovalAt?: string
+  /** IMAP only: whether the mailbox logs in with a password or a Microsoft sign-in. */
+  imapAuth?: 'password' | 'microsoft'
 }
 
 export function toPublicInstance(instance: AppInstance): PublicInstance {
@@ -137,6 +140,8 @@ export function toPublicInstance(instance: AppInstance): PublicInstance {
         // Telegram's own rule, not Evolution's: see `telegramDbUrlFor`.
         canReadMessages: canReadTelegramMessages(instance),
       }
+    case 'imessage':
+      return { ...base, label: instance.label || 'iMessage', canReadMessages: true }
     case 'imap':
       return {
         ...base,
@@ -145,6 +150,7 @@ export function toPublicInstance(instance: AppInstance): PublicInstance {
         target: instance.imap_user && instance.imap_host
           ? `${instance.imap_user} @ ${instance.imap_host}:${instance.imap_port ?? ''}`
           : undefined,
+        imapAuth: instance.imap_auth === 'microsoft' ? 'microsoft' : 'password',
       }
     default:
       return assertNever(kind, 'connection kind')
@@ -594,7 +600,69 @@ async function imapFields(input: ImapCredentialsInput) {
     imap_security: target.security,
     imap_user: target.user,
     imap_password: target.password,
+    // A password login replaces any Microsoft sign-in the row held.
+    imap_auth: 'password',
+    imap_oauth_refresh_token: '',
+    imap_oauth_access_token: '',
+    imap_oauth_expires_at: null,
   }
+}
+
+/**
+ * The columns for a Microsoft sign-in, proved by logging in over IMAP with
+ * the access token before anything is stored.
+ */
+async function microsoftImapFields(tokens: MicrosoftTokens) {
+  const target: ImapTarget = {
+    host: MICROSOFT_IMAP_HOST,
+    port: MICROSOFT_IMAP_PORT,
+    security: 'tls',
+    user: tokens.email,
+    accessToken: async () => tokens.accessToken,
+  }
+  await probeImapConnection(target)
+  return {
+    imap_host: target.host,
+    imap_port: target.port,
+    imap_security: target.security,
+    imap_user: target.user,
+    imap_password: '',
+    imap_auth: 'microsoft',
+    imap_oauth_refresh_token: tokens.refreshToken,
+    imap_oauth_access_token: tokens.accessToken,
+    imap_oauth_expires_at: tokens.expiresAt,
+  }
+}
+
+/** Create a mailbox connection from a finished Microsoft sign-in. */
+export async function provisionMicrosoftImapInstance(
+  actor: Actor,
+  tokens: MicrosoftTokens,
+  label?: string,
+): Promise<AppInstance> {
+  const fields = await microsoftImapFields(tokens)
+  const instance = await insertRow<AppInstance>('instances', {
+    org: actor.org.id,
+    created_by: actor.user.id,
+    kind: 'imap',
+    name: generateInstanceName(),
+    ...fields,
+    label: label?.trim() || fields.imap_user,
+  })
+  await requestImapSync(instance).catch(cause => console.error(`[imap] first sync of ${instance.id} did not start`, cause))
+  return instance
+}
+
+/** Replace a mailbox's login with a Microsoft sign-in; same rules as `updateImapCredentials`. */
+export async function updateMicrosoftImapCredentials(instance: AppInstance, tokens: MicrosoftTokens): Promise<AppInstance> {
+  const fields = await microsoftImapFields(tokens)
+  const updated = await updateRow<AppInstance>('instances', instance.id, fields)
+  await resetIfIdentityChanged(updated, { host: fields.imap_host, user: fields.imap_user })
+  const sql = await appDb()
+  await sql`UPDATE app.mail_sync_state SET auth_failed = false WHERE instance_id = ${instance.id}`
+  await closeImapFor(instance)
+  await requestImapSync(updated).catch(cause => console.error(`[imap] sync of ${instance.id} did not start`, cause))
+  return updated
 }
 
 /**
@@ -611,7 +679,7 @@ export async function getImapHealth(instance: AppInstance): Promise<ConnectionHe
 
   const state = await mailSyncState(instance)
   if (!state?.lastAttemptAt) return { state: 'connecting', detail: 'Waiting for the first sync.' }
-  if (state.authFailed) return { state: 'close', error: imapErrorMessage('auth') }
+  if (state.authFailed) return { state: 'close', error: imapErrorMessage(instance.imap_auth === 'microsoft' ? 'auth_microsoft' : 'auth') }
 
   const failedLast = state.lastErrorAt && (!state.lastSuccessAt || state.lastErrorAt > state.lastSuccessAt)
   if (failedLast) return { state: 'close', error: imapErrorMessage(state.lastErrorCode ?? 'connection failed') }
@@ -1647,7 +1715,7 @@ export async function deleteInstance(
       }
     }
   }
-  else {
+  else if (kind !== 'imessage') {
     assertNever(kind, 'connection kind')
   }
 
@@ -1682,7 +1750,8 @@ export async function historyLimited(instance: AppInstance): Promise<boolean | u
     case 'whatsapp': ownBackend = onDeploymentServer(instance); break
     case 'telegram': ownBackend = onDeploymentBridge(instance); break
     case 'postgres':
-    case 'imap': return undefined
+    case 'imap':
+    case 'imessage': return undefined
     default: return assertNever(kind)
   }
   if (!ownBackend) return false
@@ -1900,6 +1969,8 @@ export async function connectionState(
       return await getTelegramStatus(instance)
     case 'imap':
       return await getImapHealth(instance)
+    case 'imessage':
+      return await getIMessageHealth(instance)
     default:
       return assertNever(kind, 'connection kind')
   }

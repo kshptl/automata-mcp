@@ -17,9 +17,11 @@ leaving a connection that never syncs.
 - **Use an app password.** Gmail (with 2-Step Verification on), iCloud, Fastmail,
   Yahoo and Zoho issue passwords meant for exactly this. You can revoke one
   without changing your main password.
-- **Microsoft 365 and Outlook.com cannot be connected.** Microsoft no longer
-  accepts passwords over IMAP and requires OAuth, which this connection does not
-  support.
+- **Microsoft 365 and Outlook.com use Sign in with Microsoft.** Microsoft no
+  longer accepts passwords over IMAP. When the operator has registered an app
+  (below), the create form offers **Sign in with Microsoft**: the mailbox is
+  connected over IMAP with XOAUTH2, and the refresh token is stored in place of
+  a password. Without that registration these mailboxes cannot be connected.
 - **There is no unencrypted option.** Choose **TLS** (usually port 993) or
   **STARTTLS** (usually 143). STARTTLS is enforced: a server that does not
   upgrade the connection is refused, rather than sent the password in clear.
@@ -28,6 +30,31 @@ leaving a connection that never syncs.
 **Change credentials** on the connection's page replaces them, proved the same
 way. Every connector token keeps working. If the new login is a *different*
 mailbox, everything synced from the old one is deleted first.
+
+## Sign in with Microsoft (operator setup)
+
+1. In the Microsoft Entra admin center (entra.microsoft.com → App
+   registrations → New registration), create an app. For **Supported account
+   types** pick *personal Microsoft accounts only* (Outlook.com / Hotmail) or
+   *any organizational directory and personal accounts*.
+2. Add a **Web** redirect URI: `<NUXT_PUBLIC_APP_URL>/api/oauth/microsoft/callback`.
+3. Under **Certificates & secrets**, create a client secret.
+4. Under **API permissions**, add *Office 365 Exchange Online* (on a personal-only
+   app it appears under Microsoft Graph's "Outlook" scopes) →
+   delegated `IMAP.AccessAsUser.All`, plus `offline_access`.
+5. Set, and restart:
+
+   ```
+   NUXT_MICROSOFT_CLIENT_ID=<application (client) id>
+   NUXT_MICROSOFT_CLIENT_SECRET=<secret value>
+   NUXT_MICROSOFT_TENANT=consumers   # personal only; `common` for both kinds
+   ```
+
+The access token is renewed automatically before it expires. If Microsoft
+refuses the stored sign-in (revoked, password changed), sync stops as it does
+for a refused password, and the dashboard offers **Sign in with Microsoft
+again**. The refresh token sits in clear in the app database, like an IMAP
+password.
 
 ## What is stored and what is not
 

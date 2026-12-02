@@ -46,7 +46,9 @@ export default defineKindTool({
     + 'instead of paging read-messages when you are looking for something by '
     + 'what it says. One person can be stored under two ids — a `@lid` and their '
     + 'phone number; when this connector has linked them, a `jid` filter covers '
-    + 'both (listed in `jids`) and every hit is labelled with one id per person.',
+    + 'both (listed in `jids`) and every hit is labelled with one id per person. Set includeMedia '
+    + 'to retrieve media for the matches. If nextMediaOffset is present, repeat the search '
+    + 'with the same window and mediaOffset set to that value.',
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
@@ -61,6 +63,8 @@ export default defineKindTool({
     jid: z.string().optional().describe('Restrict to one chat, using a `jid` from list-chats. Omit to search every chat.'),
     since: z.string().optional().describe('Only messages at or after this date, e.g. 2024-03-01 or 2024-03-01T12:00:00Z'),
     until: z.string().optional().describe('Only messages at or before this date'),
+    includeMedia: z.boolean().default(false).describe('Include downloadable media and structured message details'),
+    mediaOffset: z.number().int().min(0).max(100).default(0).describe('nextMediaOffset from the previous response for this search'),
     fromMe: z.boolean().optional().describe('true for only messages you sent, false for only messages you received'),
     limit: z.number().int().min(1).max(100).default(20).describe('How many matches to return'),
     includeReactions: z.boolean().default(false).describe(
@@ -69,7 +73,7 @@ export default defineKindTool({
       + 'character, and it rarely answers a question about what was said.',
     ),
   },
-  handler: async ({ query, jid, since, until, fromMe, limit, includeReactions }) => {
+  handler: async ({ query, jid, since, until, fromMe, limit, includeReactions, includeMedia, mediaOffset }) => {
     const { instance, scope } = useMcpAuth()
 
     const terms = splitSearchTerms(query, 'query')
@@ -81,6 +85,7 @@ export default defineKindTool({
     // person's other JID only when the token is scoped to that one too.
     const links = await lidLinks(instance)
     const chat = jid ? expandChat(scope, links, jid) : undefined
+    const mediaUntil = includeMedia ? parseDateBound(until, 'until')?.toISOString() ?? new Date().toISOString() : undefined
 
     const historyCheck = recentHistoryOnly(instance)
     const { hits: stored, truncated } = await searchMessages(instance, {
@@ -90,7 +95,7 @@ export default defineKindTool({
       // out-of-scope messages are never read.
       allowedJids: chat || scope.allChats ? undefined : scope.chatJids,
       since,
-      until,
+      until: mediaUntil ?? until,
       fromMe,
       includeReactions,
       limit,
@@ -106,10 +111,11 @@ export default defineKindTool({
       historyCheck,
     ])
 
-    return {
+    const result = {
       query,
-      matches: hits.map(hit => ({
+      matches: hits.map((hit, index) => ({
         jid: hit.jid,
+        messageJid: stored[index]?.jid,
         id: hit.id,
         fromMe: hit.fromMe,
         author: authorName({ fromMe: hit.fromMe, ...hit.sender }, directory),
@@ -131,6 +137,10 @@ export default defineKindTool({
       // never imported. Every response, since a search can miss them anywhere.
       ...(partialHistory && { recentHistoryOnly: true, note: RECENT_HISTORY_NOTE }),
     }
+    return includeMedia
+      ? withWhatsAppContent({ ...result, window: { since, until: mediaUntil } },
+          stored.flatMap(hit => hit.id && hit.jid && hit.type !== 'conversation' ? [{ jid: hit.jid, id: hit.id }] : []), mediaOffset)
+      : result
   },
 })
 

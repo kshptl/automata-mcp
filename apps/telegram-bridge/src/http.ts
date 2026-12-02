@@ -61,11 +61,28 @@ const webhookBody = z.object({
 
 const resolveBody = z.object({ query: z.string().trim().min(1).max(256) })
 
+const imageBody = z.object({
+  chatId: z.string().regex(/^-?[1-9]\d{0,18}$/, { abort: true }).refine(id => {
+    return BigInt.asIntN(64, BigInt(id)).toString() === id
+  }, 'Expected a signed 64-bit chat ID'),
+  messageId: z.number().int().positive().max(2_147_483_647),
+})
+
+const messageContentBody = imageBody.extend({
+  attachmentIndex: z.number().int().nonnegative().optional(),
+  offset: z.number().int().nonnegative().optional(),
+  fileId: z.string().min(1).max(100).optional(),
+  inline: z.boolean().optional(),
+  imagesOnly: z.boolean().optional(),
+}).refine(body => (body.offset === undefined && body.fileId === undefined) || body.attachmentIndex !== undefined,
+  'An attachment index is required when resuming a download')
+
 const sendBody = z.object({
   // A marked chat id as a string: a JS number would round a 64-bit id into a different chat.
   chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits'),
   // Telegram's own limit for one text message.
   text: z.string().min(1).max(4096),
+  replyToMessageId: z.number().int().positive().max(2_147_483_647).optional(),
 })
 
 export function createBridgeServer(manager: SessionManager, config: BridgeConfig): Server {
@@ -142,10 +159,24 @@ export function createBridgeServer(manager: SessionManager, config: BridgeConfig
       handle: async ({ id, body }) => ({ status: 200, body: await manager.resolve(id, parse(resolveBody, body).query) }),
     },
     {
+      label: 'POST /sessions/:id/image', method: 'POST', pattern: /^\/sessions\/([^/]+)\/image$/, access: 'session', needsTelegram: true,
+      handle: async ({ id, body }) => {
+        const { chatId, messageId } = parse(imageBody, body)
+        return { status: 200, body: await manager.image(id, chatId, messageId) }
+      },
+    },
+    {
+      label: 'POST /sessions/:id/message-content', method: 'POST', pattern: /^\/sessions\/([^/]+)\/message-content$/, access: 'session', needsTelegram: true,
+      handle: async ({ id, body }) => {
+        const { chatId, messageId, ...options } = parse(messageContentBody, body)
+        return { status: 200, body: await manager.messageContent(id, chatId, messageId, options) }
+      },
+    },
+    {
       label: 'POST /sessions/:id/send', method: 'POST', pattern: /^\/sessions\/([^/]+)\/send$/, access: 'session', needsTelegram: true,
       handle: async ({ id, body }) => {
-        const { chatId, text } = parse(sendBody, body)
-        return { status: 200, body: await manager.send(id, chatId, text) }
+        const { chatId, text, replyToMessageId } = parse(sendBody, body)
+        return { status: 200, body: await manager.send(id, chatId, text, replyToMessageId) }
       },
     },
   ]

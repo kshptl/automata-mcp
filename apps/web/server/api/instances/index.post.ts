@@ -48,6 +48,7 @@ const body = z.discriminatedUnion('kind', [
       dbUrl: z.string().min(1).max(2000).optional(),
     }).optional(),
   }),
+  z.object({ kind: z.literal('imessage'), label: z.string().max(100).optional() }),
   // A mailbox. No plaintext option: `starttls` must upgrade or it fails.
   z.object({
     kind: z.literal('imap'),
@@ -86,6 +87,9 @@ export default defineEventHandler(async (event) => {
       break
     case 'telegram':
       instance = await provisionTelegramInstance(actor, { label: parsed.label, server: parsed.server })
+      break
+    case 'imessage':
+      instance = await provisionIMessageInstance(actor, parsed.label)
       break
     case 'imap':
       instance = await provisionImapInstance(actor, parsed)

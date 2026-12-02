@@ -1,5 +1,18 @@
 # WhatsApp connections
 
+To quote and reply, pass the original message’s string `id` as
+`replyToMessageId` to `send-text-message` and use its `messageJid` as
+`number`. The connector checks that the original belongs to that conversation
+and that the token can send there.
+
+Set `includeMedia: true` on reads or searches for photos, files and structured
+details such as poll options and locations. Repeat the same query with its
+`window.until` and `mediaOffset` set to the last `nextMediaOffset` to finish a
+large response. For a single message, use `get-whatsapp-message-content`.
+Attachments up to 24 MiB can be downloaded in chunks using `file.nextOffset`.
+Download availability depends on WhatsApp, and encrypted poll votes remain
+encrypted.
+
 ## Reading and searching messages
 
 `NUXT_EVOLUTION_DATABASE_URL` is **required** for accounts on this deployment's

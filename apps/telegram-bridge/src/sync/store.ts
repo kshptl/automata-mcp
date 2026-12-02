@@ -362,6 +362,14 @@ export class SyncStore {
     return row
   }
 
+  async hasLiveMessage(chatId: string, messageId: number): Promise<boolean> {
+    const [row] = await this.sql`
+      SELECT 1 FROM messages
+      WHERE session_id = ${this.sessionId} AND chat_id = ${chatId}
+        AND message_id = ${messageId} AND deleted_at IS NULL`
+    return row !== undefined
+  }
+
   async userAccessHash(userId: string): Promise<string | null> {
     const [row] = await this.sql<{ access_hash: string | null }[]>`
       SELECT access_hash FROM users WHERE session_id = ${this.sessionId} AND user_id = ${userId}`

@@ -856,6 +856,126 @@
         "idempotentHint": false,
         "openWorldHint": true
       }
+    },
+    {
+      "name": "get-imessage-status",
+      "title": "Get iMessage status",
+      "description": "[iMessage] Check whether the configured Mac can read its Messages database.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "description": "One sentence: why you are calling this tool, i.e. what the user asked for. Do not include names, contact details, message text or other personal data.",
+            "type": "string",
+            "maxLength": 2000
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list-imessage-chats",
+      "title": "List iMessage chats",
+      "description": "[iMessage] List configured iMessage chats allowed by this token. Pass a chat’s chatId to the read and search tools.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "description": "One sentence: why you are calling this tool, i.e. what the user asked for. Do not include names, contact details, message text or other personal data.",
+            "type": "string",
+            "maxLength": 2000
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "read-imessage-messages",
+      "title": "Read recent iMessages",
+      "description": "[iMessage] Read recent text from one allowed chat. This reads a bounded window on the Mac, newest first. The window may also contain carrier messages, which are excluded from the results.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "chatId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Chat ID from list-imessage-chats"
+          },
+          "limit": {
+            "default": 20,
+            "description": "Maximum recent rows to examine",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "reason": {
+            "description": "One sentence: why you are calling this tool, i.e. what the user asked for. Do not include names, contact details, message text or other personal data.",
+            "type": "string",
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "chatId"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "search-imessage-messages",
+      "title": "Search recent iMessages",
+      "description": "[iMessage] Find literal text in a bounded recent window of one allowed iMessage chat. A miss does not rule out older messages.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "chatId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Chat ID from list-imessage-chats"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "limit": {
+            "default": 50,
+            "description": "Maximum recent rows to search",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "reason": {
+            "description": "One sentence: why you are calling this tool, i.e. what the user asked for. Do not include names, contact details, message text or other personal data.",
+            "type": "string",
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "chatId",
+          "query"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
     }
   ]
 }

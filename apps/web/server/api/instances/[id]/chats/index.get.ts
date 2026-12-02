@@ -35,7 +35,7 @@ const query = z.object({
 })
 
 export default defineEventHandler(async (event) => {
-  const { instance, kind } = await requireReadableInstanceOfKinds(event, getRouterParam(event, 'id'), ['whatsapp', 'telegram', 'imap'])
+  const { instance, kind } = await requireReadableInstanceOfKinds(event, getRouterParam(event, 'id'), ['whatsapp', 'telegram', 'imap', 'imessage'])
 
   const params = await getValidatedQuery(event, q => query.parse(q))
 
@@ -57,6 +57,10 @@ export default defineEventHandler(async (event) => {
       return await listTelegramChatsForPicker(instance, table
         ? { take: limit, skip: (page - 1) * limit, q: params.q, sort: params.sort, dir: params.dir }
         : { take: params.take ?? 500, skip: params.skip ?? 0 })
+    case 'imessage':
+      return await listIMessageChatsForPicker(instance, table
+        ? { take: limit, skip: (page - 1) * limit, q: params.q }
+        : { take: params.take ?? MAX_TAKE, skip: params.skip ?? 0 })
     case 'imap':
       // Folders, in the picker's row shape: `jid` carries the path, which is
       // what a mail token's chat scope stores. One page — a mailbox has tens of

@@ -29,7 +29,8 @@ export default defineKindTool({
   kind: 'whatsapp',
   title: 'Send WhatsApp message',
   description:
-    'Send a plain-text WhatsApp message from the connected account. To reply in '
+    'Send a plain-text WhatsApp message from the connected account. To quote and reply to a specific message, '
+    + 'set replyToMessageId to its string id and pass its messageJid (or chat jid) as number. To send in '
     + 'an existing conversation, pass its `jid` from list-chats or read-messages '
     + 'as `number`, exactly as returned. A chat whose jid ends in `@lid` is '
     + 'addressed by a WhatsApp privacy alias: its digits are not a phone number, '
@@ -53,8 +54,9 @@ export default defineKindTool({
       + 'included, digits only, no "+", spaces or dashes, e.g. 5511999999999',
     ),
     text: z.string().min(1).describe('Message body'),
+    replyToMessageId: z.string().min(1).max(200).optional().describe('String id of the message to quote from read-messages or search-messages'),
   },
-  handler: async ({ number, text }) => {
+  handler: async ({ number, text, replyToMessageId }) => {
     const { instance, scope, sendDisclaimer } = useMcpAuth()
 
     // First, so a stripped LID is refused as that rather than resolved as a
@@ -64,14 +66,30 @@ export default defineKindTool({
     // Resolves the number through Evolution and compares exact JIDs. Fails
     // closed — an unverifiable recipient is refused, not sent to. No-op when
     // the token is not chat-scoped.
-    await assertNumberAllowed(instance, scope, number)
+    let recipient = number
+    let quoted
+    if (replyToMessageId !== undefined) {
+      if (!/^[^@\s]+@(lid|s\.whatsapp\.net|g\.us)$/.test(number)) {
+        throw createError({ statusCode: 400, message: 'Pass the original message’s full WhatsApp JID as number when replying.' })
+      }
+      const links = await lidLinks(instance)
+      const { jids } = expandChat(scope, links, number)
+      const records = await whatsappMessageRecords(instance, jids.map(jid => ({ jid, id: replyToMessageId })))
+      const target = records.find(row => row.key.remoteJid === number) ?? records[0]
+      if (!target?.key.remoteJid || !target.message || classifyContent(target.message, target.messageType ?? undefined).noise) {
+        throw createError({ statusCode: 404, message: 'The quoted message was not found in this chat. Nothing was sent.' })
+      }
+      recipient = target.key.remoteJid
+      quoted = { key: target.key, message: target.message }
+    }
+    await assertNumberAllowed(instance, scope, recipient)
 
     const evolution = useEvolutionClient()
     let result: Record<string, unknown>
     try {
       result = await evolution<Record<string, unknown>>(`/message/sendText/${encodeURIComponent(instance.name)}`, {
         method: 'POST',
-        body: { number, text: withSendDisclaimer(text, sendDisclaimer) },
+        body: { number: recipient, text: withSendDisclaimer(text, sendDisclaimer), ...(quoted && { quoted }) },
       })
     }
     catch (error) {
@@ -81,6 +99,10 @@ export default defineKindTool({
     }
     // The socket answered: any dead-socket evidence is out of date (#205).
     noteSocketAlive(instance)
-    return sendDisclaimer ? { ...result, disclaimerAppended: sendDisclaimer } : result
+    return {
+      ...result,
+      ...(replyToMessageId !== undefined && { requestedReplyToMessageId: replyToMessageId }),
+      ...(sendDisclaimer && { disclaimerAppended: sendDisclaimer }),
+    }
   },
 })

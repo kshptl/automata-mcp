@@ -12,6 +12,7 @@ import {
   SendIcon,
   SmartphoneIcon,
 } from '@lucide/vue'
+import { toast } from 'vue-sonner'
 
 /**
  * Pick a kind, then fill in that kind's form.
@@ -22,6 +23,7 @@ import {
  * actually connecting, which is not something a refresh should re-do either.
  */
 const kind = ref<InstanceKind | undefined>()
+const { data: iMessageSetup, status: iMessageSetupStatus } = await useFetch<{ available: boolean }>('/api/imessage/availability', { lazy: true })
 const label = ref('')
 const busy = ref(false)
 
@@ -67,6 +69,11 @@ const kindCards: Record<InstanceKind, KindCard> = {
     description: 'Point Claude at a database with a connection string or its parameters. Read-only by default.',
     icon: DatabaseIcon,
   },
+  imessage: {
+    title: 'iMessage',
+    description: 'Read approved iMessage conversations from a Mac.',
+    icon: AppleIcon,
+  },
   imap: {
     title: 'Email (IMAP)',
     description: 'Connect a mailbox with its IMAP login. Claude can list, search and read email and its attachments.',
@@ -86,13 +93,8 @@ const groups: {
 }[] = [
   {
     heading: 'Messaging apps',
-    kinds: ['whatsapp', 'telegram'],
+    kinds: ['whatsapp', 'telegram', 'imessage'],
     soon: [
-      {
-        title: 'iMessage',
-        description: 'Read and send from the Messages account on a Mac.',
-        icon: AppleIcon,
-      },
       {
         title: 'SMS',
         description: 'Read and send text messages through an SMS provider.',
@@ -167,6 +169,38 @@ const dsn = ref('')
 // IMAP
 const imap = ref<ImapCredentials>(emptyImapCredentials())
 
+// Sign in with Microsoft: offered only when the deployment has an app
+// registration. The sign-in leaves this page and comes back to the new
+// connection, or here with `oauthError` when it failed.
+const route = useRoute()
+const { data: microsoftInfo } = await useFetch<{ available: boolean }>('/api/oauth/microsoft/available', { server: false })
+const microsoftAvailable = computed(() => Boolean(microsoftInfo.value?.available))
+const microsoftBusy = ref(false)
+
+if (route.query.kind === 'imap') kind.value = 'imap'
+onMounted(() => {
+  const error = route.query.oauthError
+  if (typeof error === 'string' && error) {
+    toast.error('Could not connect the Outlook mailbox', { description: error })
+    navigateTo({ query: { ...route.query, oauthError: undefined } }, { replace: true })
+  }
+})
+
+async function signInWithMicrosoft() {
+  microsoftBusy.value = true
+  try {
+    const { url } = await $fetch<{ url: string }>('/api/oauth/microsoft/start', {
+      method: 'POST',
+      body: { mode: 'create', label: label.value || undefined },
+    })
+    await navigateTo(url, { external: true })
+  }
+  catch (err) {
+    toastApiError(err, 'Could not start the Microsoft sign-in', { isAdmin: true })
+    microsoftBusy.value = false
+  }
+}
+
 // Whether this deployment's own Telegram bridge can serve Telegram — asked when
 // Telegram is picked, so a bridge running without its API credentials says what
 // to set before the form is filled in rather than on the click. Re-asked on every
@@ -198,6 +232,7 @@ const telegramBlocked = computed(() =>
 const canSubmit = computed(() => {
   if (busy.value) return false
   if (kind.value === 'postgres') return dsn.value.trim().length > 0
+  if (kind.value === 'imessage') return iMessageSetup.value?.available === true
   if (kind.value === 'imap') return imapCredentialsBody(imap.value) !== undefined
   if (kind.value === 'whatsapp' || kind.value === 'telegram') {
     if (!ownServer.value) return !telegramBlocked.value
@@ -335,7 +370,7 @@ async function create() {
             <Input
               id="label"
               v-model="label"
-              :placeholder="kind === 'postgres' ? 'Production analytics' : kind === 'telegram' ? 'Personal Telegram' : kind === 'imap' ? 'Work inbox' : 'Work phone'"
+              :placeholder="kind === 'imessage' ? 'My iMessage' : kind === 'postgres' ? 'Production analytics' : kind === 'telegram' ? 'Personal Telegram' : kind === 'imap' ? 'Work inbox' : 'Work phone'"
               @keydown.enter="create"
             />
             <p class="text-xs text-muted-foreground">
@@ -359,6 +394,19 @@ async function create() {
           <!-- IMAP -->
           <template v-else-if="kind === 'imap'">
             <Separator />
+            <div v-if="microsoftAvailable" class="space-y-2">
+              <Button type="button" variant="outline" class="w-full" :disabled="microsoftBusy || busy" @click="signInWithMicrosoft">
+                {{ microsoftBusy ? 'Opening Microsoft…' : 'Sign in with Microsoft (Outlook.com, Hotmail, Microsoft 365)' }}
+              </Button>
+              <p class="text-xs text-muted-foreground">
+                Outlook mailboxes no longer accept passwords over IMAP. Signing in with
+                Microsoft grants IMAP access only; you can revoke it at
+                account.microsoft.com → Privacy → Apps and services.
+              </p>
+              <div class="flex items-center gap-3 pt-1 text-xs text-muted-foreground">
+                <Separator class="flex-1" /> or use an IMAP password <Separator class="flex-1" />
+              </div>
+            </div>
             <div class="space-y-2">
               <ImapCredentialsInput v-model="imap" id-prefix="imap" />
               <p class="text-xs text-muted-foreground">
@@ -367,6 +415,20 @@ async function create() {
                 app password you can revoke on its own.
               </p>
             </div>
+          </template>
+
+          <template v-else-if="kind === 'imessage'">
+            <p v-if="iMessageSetup?.available" class="text-sm text-muted-foreground">
+              Connect the Mac configured for this organization. You can choose which of its approved chats each token can read.
+            </p>
+            <p v-else-if="iMessageSetupStatus === 'pending'" class="text-sm text-muted-foreground">Checking the Mac setup…</p>
+            <NoticeCard v-else title="iMessage bridge setup required">
+              <template #description>
+                <p class="mt-1 text-sm text-muted-foreground">
+                  Ask the deployment operator to configure a Messages source for this organization.
+                </p>
+              </template>
+            </NoticeCard>
           </template>
 
           <!-- Telegram -->
@@ -584,10 +646,10 @@ async function create() {
 
           <Button class="w-full" :disabled="!canSubmit" @click="create">
             <template v-if="busy">
-              {{ kind === 'postgres' || kind === 'imap' ? 'Connecting…' : 'Setting up…' }}
+              {{ kind === 'postgres' || kind === 'imap' || kind === 'imessage' ? 'Connecting…' : 'Setting up…' }}
             </template>
             <template v-else>
-              {{ kind === 'postgres' ? 'Connect database' : kind === 'imap' ? 'Connect mailbox' : 'Continue to QR code' }}
+              {{ kind === 'postgres' ? 'Connect database' : kind === 'imap' ? 'Connect mailbox' : kind === 'imessage' ? 'Connect iMessage' : 'Continue to QR code' }}
             </template>
           </Button>
 
@@ -597,7 +659,7 @@ async function create() {
         </CardContent>
       </Card>
 
-      <div class="rounded-md border border-amber-500/40 bg-amber-500/5 p-4 text-sm">
+      <div v-if="kind !== 'imessage'" class="rounded-md border border-amber-500/40 bg-amber-500/5 p-4 text-sm">
         <template v-if="kind === 'postgres'">
           <p class="font-medium">
             Connect with a role that can do only what you need.
@@ -617,7 +679,7 @@ async function create() {
           <p class="mt-1 text-muted-foreground">
             Most providers issue app passwords for exactly this: one you can revoke
             without changing your main password. Microsoft 365 and Outlook.com no
-            longer accept passwords over IMAP and cannot be connected this way.
+            longer accept passwords over IMAP; use Sign in with Microsoft for those.
             Headers sync here; message bodies and attachments are fetched from your
             mail server only when Claude asks, and never stored.
           </p>

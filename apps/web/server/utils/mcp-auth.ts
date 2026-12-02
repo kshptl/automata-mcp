@@ -65,6 +65,7 @@ export type McpAuth =
   | (McpAuthBase & { kind: 'postgres' })
   | (McpAuthBase & { kind: 'telegram', telegram: TelegramCredentials })
   | (McpAuthBase & { kind: 'imap' })
+  | (McpAuthBase & { kind: 'imessage' })
 
 /**
  * One row per token, joined to everything that decides whether it still works.
@@ -275,6 +276,9 @@ export async function resolveMcpAuth(event: H3Event): Promise<McpAuth | undefine
       auth = { ...base, kind: 'telegram', telegram }
       break
     }
+    case 'imessage':
+      auth = { ...base, kind: 'imessage' }
+      break
     case 'imap': {
       if (!instance.imap_host || !instance.imap_user) {
         console.error(`[mcp-auth] instance ${instance.id} is kind=imap with no mailbox; token ${record.id} refused`)

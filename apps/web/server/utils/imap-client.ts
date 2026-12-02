@@ -43,7 +43,13 @@ export interface ImapTarget {
   port: number
   security: ImapSecurity
   user: string
-  password: string
+  /** Password login. Exactly one of `password` and `accessToken` is set. */
+  password?: string
+  /**
+   * XOAUTH2 login (Microsoft). Called on every connect, so a cached client
+   * rebuilt after a drop logs in with a token that is still valid.
+   */
+  accessToken?: () => Promise<string>
 }
 
 /**
@@ -102,8 +108,13 @@ const SEARCH_MAX_FOLDERS = 20
 /** The mailbox a row points at, or undefined for a row that holds none. */
 export function imapTargetOf(instance: AppInstance): ImapTarget | undefined {
   const { imap_host: host, imap_port: port, imap_security: security, imap_user: user, imap_password: password } = instance
-  if (!host || !port || !user || !password) return undefined
+  if (!host || !port || !user) return undefined
   if (security !== 'tls' && security !== 'starttls') return undefined
+  if (instance.imap_auth === 'microsoft') {
+    if (!instance.imap_oauth_refresh_token) return undefined
+    return { host, port, security, user, accessToken: () => microsoftAccessToken(instance) }
+  }
+  if (!password) return undefined
   return { host, port, security, user, password }
 }
 
@@ -136,6 +147,9 @@ export async function openImap(
   // attachment cap (+1, how readAttachment notices an oversized part) or the
   // body cap. Read per call: useRuntimeConfig needs the Nitro runtime.
   const maxLiteral = Math.max(attachmentMaxBytes() + 1, BODY_MAX_BYTES) + 64 * 1024
+  const auth = target.accessToken
+    ? { user: target.user, accessToken: await target.accessToken() }
+    : { user: target.user, pass: target.password ?? '' }
 
   const client = new ImapFlow({
     host: address,
@@ -147,7 +161,7 @@ export async function openImap(
     // certificate verification. An IP literal has nothing to send.
     ...(!isIP(target.host) && { servername: target.host }),
     tls: { rejectUnauthorized: true, ...(!isIP(target.host) && { servername: target.host }) },
-    auth: { user: target.user, pass: target.password },
+    auth,
     clientInfo: { name: 'Automata MCP' },
     logger: false,
     // Nothing here waits for push; an IDLE left running would hold the
@@ -267,7 +281,9 @@ export function describeImapError(cause: unknown): DescribedImapError {
           ? 'dns'
           : error.code === 'LineTooLarge' || error.code === 'LiteralTooLarge' || error.code === 'ResponseTooLarge'
             ? 'too_large'
-            : error.code ?? 'connection failed'
+            : error.code === 'oauth'
+              ? 'oauth'
+              : error.code ?? 'connection failed'
   return { code, auth: code === 'auth', message: imapErrorMessage(code) }
 }
 
@@ -293,6 +309,12 @@ export function imapErrorMessage(code: string): string {
         + 'The server log has the cause; the sync retries every two minutes.'
     case 'host_refused':
       return 'The mail server\'s address is not one this deployment may connect to.'
+    case 'oauth':
+      return 'Could not renew the Microsoft sign-in. The sync retries every two minutes; if it keeps failing, '
+        + 'sign in with Microsoft again on the connection\'s page.'
+    case 'auth_microsoft':
+      return 'Microsoft refused the stored sign-in (it was revoked, expired, or the password changed). '
+        + 'Sign in with Microsoft again on the connection\'s page.'
     case 'too_large':
       return 'The mail server sent a reply larger than this connector accepts, and the connection was closed.'
     default:
@@ -317,7 +339,10 @@ function liveKey(instance: AppInstance) {
 export async function imapFor(instance: AppInstance): Promise<ImapFlow> {
   const target = requireTarget(instance)
   const key = liveKey(instance)
-  const secret = [target.host, target.port, target.security, target.user, target.password].join('\0')
+  // An OAuth client's access token rotates hourly while the login it opened
+  // stays good, so it is not part of the secret; a new sign-in closes the
+  // cached client explicitly (`closeImapFor`).
+  const secret = [target.host, target.port, target.security, target.user, target.password ?? `oauth:${instance.imap_auth}`].join('\0')
 
   const acquire = () => keyedResource<ImapFlow>(key, secret, {
     build: () => openImap(target),

@@ -34,6 +34,10 @@ export default defineNuxtConfig({
   modules: ['shadcn-nuxt', '@nuxtjs/mcp-toolkit'],
 
   nitro: {
+    // Allow a replacement build to finish without overwriting the running server.
+    ...(process.env.AUTOMATA_BUILD_OUTPUT_DIR
+      ? { output: { dir: process.env.AUTOMATA_BUILD_OUTPUT_DIR } }
+      : {}),
     experimental: {
       // Required. MCP tool handlers are invoked by the MCP SDK and receive its
       // `RequestHandlerExtra` — not an H3 event. `useEvent()` is the only way to
@@ -72,6 +76,16 @@ export default defineNuxtConfig({
     name: 'MCP Controller',
     version: '0.1.0',
     route: '/mcp',
+    security: {
+      // The toolkit replaces its same-origin default when an allowlist is set.
+      allowedOrigins: [
+        'http://localhost:3000',
+        'http://127.0.0.1:3000',
+        'https://home.tail30f4c0.ts.net:8443',
+        'https://claude.ai',
+        'https://claude.com',
+      ],
+    },
     // The fallback, used for an unauthenticated request and if the hook in
     // server/plugins/mcp-instructions.ts ever stops firing. WhatsApp rather than
     // something neutral, so a degradation lands on today's behaviour.
@@ -119,6 +133,9 @@ export default defineNuxtConfig({
     // docs/whatsapp.md "Reading and searching messages".
     evolutionDatabaseUrl: '',
 
+    // Private self-hosted iMessage source file. See docs/imessage.md.
+    imessageConfigPath: '',
+
     // The *default* Telegram bridge (apps/telegram-bridge), for Telegram
     // connections that did not bring their own. Optional, like Evolution's.
     telegramUrl: '',
@@ -140,6 +157,15 @@ export default defineNuxtConfig({
     imapBackfillDays: '365',
     imapBackfillMax: '50000',
     imapAttachmentMaxBytes: String(10 * 1024 * 1024),
+    // Sign in with Microsoft for Outlook.com / Microsoft 365 mailboxes, which
+    // no longer accept passwords over IMAP. Optional: with no client id the
+    // option is hidden. An Entra app registration with the redirect URI
+    // <NUXT_PUBLIC_APP_URL>/api/oauth/microsoft/callback and the delegated
+    // permissions IMAP.AccessAsUser.All and offline_access. Tenant 'common'
+    // takes work and personal accounts; 'consumers' for personal only.
+    microsoftClientId: '',
+    microsoftClientSecret: '',
+    microsoftTenant: 'common',
 
     // Per-minute budgets on /mcp, so one runaway agent loop cannot slow the
     // shared backends for everyone: every request per token and per

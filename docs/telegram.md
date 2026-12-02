@@ -50,6 +50,35 @@ database backup hands every account over.
 
 ## Where the data lives
 
+To reply to a message, pass its `chatId` and numeric `id` as `replyToMessageId`
+to `send-telegram-message`, along with your `text`. The bridge checks the target
+in the destination chat and preserves its forum topic.
+
+Set `includeMedia: true` on `read-telegram-messages` or `search-telegram-messages`
+to include Telegram media with the messages. This includes poll questions and
+visible results, locations, contacts, stickers, voice messages, videos, and
+files. Use `includeImages: true` to request image bytes only. The
+`messageContent` field lists media by message ID. Each inline attachment’s
+`contentIndex` points to its zero-based position in the MCP `content` array. If you receive
+`nextImageOffset`, repeat the same query with `until` set to `window.until` and
+`imageOffset` set to `nextImageOffset`. Continue until there is no image offset
+before advancing to the next message page. Large responses and slow downloads
+can trigger a continuation.
+
+Attachments marked `available` can be downloaded with
+`get-telegram-message-content` and their `attachmentIndex`. For a large file,
+repeat with the same `fileId` and `attachmentIndex`, using the previous
+`nextOffset` as `offset`. Decode the resource blobs in byte-offset order to
+reconstruct the file. Telegram content that has expired, been deleted, or is
+unavailable to the linked account cannot be downloaded. External previews and
+live streams may carry metadata only.
+
+To fetch a specific image, call `get-telegram-image` with the `chatId` and numeric message
+`id` from a read or search result. The bridge fetches the image from Telegram on
+demand and returns it as MCP image content. It supports photos and JPEG, PNG, GIF
+and WebP files up to 5 MiB. For a photo, it selects the largest available size
+within that limit. Each photo in an album has its own message ID.
+
 In the **same Postgres database Evolution uses**, in its own `telegram` schema.
 The bridge creates the schema and its tables on first start and never touches
 `public`, where Evolution's tables are, so the two cannot collide. On Railway that

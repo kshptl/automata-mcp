@@ -44,6 +44,7 @@ export function instanceKind(instance: Pick<AppInstance, 'kind'>): InstanceKind 
     case 'whatsapp':
     case 'postgres':
     case 'telegram':
+    case 'imessage':
     case 'imap':
       return kind
     default:

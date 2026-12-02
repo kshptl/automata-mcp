@@ -19,7 +19,9 @@ export default defineKindTool({
     + 'message does not exist — list-telegram-chats shows which chats have incomplete '
     + 'history. A match you sent is marked `fromMe` and carries no `author`. When '
     + '`truncated` is true there were more matches than returned: narrow the search '
-    + 'rather than reporting these as all of them.',
+    + 'rather than reporting these as all of them. Set includeMedia to return images, files and '
+    + 'structured Telegram media alongside the matches. While nextImageOffset is present, repeat '
+    + 'the same search with window.until and imageOffset set to nextImageOffset to retrieve the remaining media.',
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
@@ -37,9 +39,13 @@ export default defineKindTool({
     until: z.string().optional().describe('Only messages at or before this date'),
     fromMe: z.boolean().optional().describe('true for only messages you sent, false for only messages you received'),
     limit: z.number().int().min(1).max(100).default(20).describe('How many matches to return'),
+    includeImages: z.boolean().default(false).describe('Return images alongside the matching messages.'),
+    includeMedia: z.boolean().default(false).describe('Return media details and inline attachments alongside the matching messages.'),
+    imageOffset: z.number().int().min(0).max(100).default(0).describe('Pass nextImageOffset from a response to fetch the remaining media for that same search.'),
   },
-  handler: async ({ query, chatId, since, until, fromMe, limit }) => {
+  handler: async ({ query, chatId, since, until, fromMe, limit, includeImages, includeMedia, imageOffset }) => {
     const { instance, scope } = useMcpAuth()
+    const fetchMedia = includeImages || includeMedia
 
     const terms = splitSearchTerms(query, 'query')
     if (!terms.length) {
@@ -48,16 +54,20 @@ export default defineKindTool({
 
     if (chatId) assertChatAllowed(scope, chatId)
 
+    const mediaUntil = fetchMedia ? parseDateBound(until, 'until')?.toISOString() ?? new Date().toISOString() : undefined
     const { hits, truncated } = await searchTelegramMessages(instance, {
       terms,
       chatId,
       allowedChatIds: chatId ? undefined : scopedTelegramChatIds(scope),
       since,
-      until,
+      until: mediaUntil ?? until,
       fromMe,
       limit,
     })
 
-    return { query, matches: hits, count: hits.length, truncated }
+    const result = { query, matches: hits, count: hits.length, truncated }
+    return fetchMedia
+      ? withTelegramMedia({ ...result, window: { since, until: mediaUntil } }, hits, imageOffset, !includeMedia)
+      : result
   },
 })

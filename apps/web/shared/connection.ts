@@ -22,7 +22,7 @@
  * Read a row's kind through `instanceKind()` in `server/utils/mcp-scope.ts`,
  * which refuses a value this build does not know rather than guessing.
  */
-export type InstanceKind = 'whatsapp' | 'postgres' | 'telegram' | 'imap'
+export type InstanceKind = 'whatsapp' | 'postgres' | 'telegram' | 'imap' | 'imessage'
 
 /**
  * What sort of thing a kind is.
@@ -46,6 +46,7 @@ export function connectionFamily(kind: InstanceKind): ConnectionFamily {
   switch (kind) {
     case 'whatsapp':
     case 'telegram':
+    case 'imessage':
     // A mailbox's folders take the chat axis: a token is scoped to folders the
     // way a WhatsApp token is scoped to chats.
     case 'imap':

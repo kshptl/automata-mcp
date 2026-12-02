@@ -180,6 +180,7 @@ function alertableKind(instance: AppInstance): 'whatsapp' | 'telegram' | undefin
     case 'telegram':
       return kind
     case 'postgres':
+    case 'imessage':
     case 'imap':
       return undefined
     default:

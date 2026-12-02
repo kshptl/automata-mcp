@@ -281,7 +281,7 @@ export interface AppInvitation {
  * Read it through `instanceKind()` in mcp-scope.ts rather than directly.
  *
  * Six fields are secrets — `api_key`, `admin_key`, `dsn`,
- * `evolution_db_url`, `telegram_db_url` and `imap_password`. They never leave the server:
+ * `evolution_db_url`, `telegram_db_url`, `imap_password` and the `imap_oauth_*` tokens. They never leave the server:
  * `toPublicInstance()` is the only projection the UI receives. They sit in
  * clear in the database and in every backup of it.
  *
@@ -297,6 +297,7 @@ export interface AppInvitation {
  * optional markers below are for rows built in code before they are written.
  */
 export interface AppInstance {
+  imessage_source_id?: string
   id: string
   /**
    * The owning organization. Authorization is decided against this and never
@@ -345,6 +346,15 @@ export interface AppInstance {
   imap_security?: '' | 'tls' | 'starttls'
   imap_user?: string
   imap_password?: string
+  /**
+   * IMAP only: how the mailbox logs in. `microsoft` uses XOAUTH2 with a token
+   * from `microsoft-oauth.ts`; the refresh and access tokens are secrets like
+   * `imap_password` and are read only there.
+   */
+  imap_auth?: 'password' | 'microsoft'
+  imap_oauth_refresh_token?: string
+  imap_oauth_access_token?: string
+  imap_oauth_expires_at?: string
   label?: string
   created?: string
   /**

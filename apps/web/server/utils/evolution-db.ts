@@ -629,6 +629,31 @@ export interface MessageRecord {
   messageTimestamp: number | null
   message: unknown
   mentioned: string[] | null
+  stanzaId?: string | null
+}
+
+export type StoredWhatsAppMessage = Pick<MessageRecord, 'message' | 'messageType' | 'stanzaId'> & { key: MessageKey }
+
+export async function whatsappMessageRecords(
+  instance: AppInstance,
+  refs: ReadonlyArray<{ jid: string, id: string }>,
+): Promise<StoredWhatsAppMessage[]> {
+  if (!refs.length) return []
+  const { query } = await evolutionDbFor(instance)
+  const instanceId = await resolveEvolutionInstanceId(instance)
+  try {
+    return await query(sql => sql<StoredWhatsAppMessage[]>`
+      SELECT DISTINCT ON (wanted.jid, wanted.id) m.key, m.message, m."messageType",
+             m."contextInfo"->>'stanzaId' AS "stanzaId"
+      FROM jsonb_to_recordset(${sql.json(refs.map(({ jid, id }) => ({ jid, id })))}::jsonb) AS wanted(jid text, id text)
+      JOIN "Message" m ON m."instanceId" = ${instanceId}
+        AND m.key->>'remoteJid' = wanted.jid AND m.key->>'id' = wanted.id
+      ORDER BY wanted.jid, wanted.id, (m.message IS NOT NULL) DESC, m."messageTimestamp" DESC, m.id DESC
+    `)
+  }
+  catch (error) {
+    throw readFailure('[message-content]', 'Message lookup is temporarily unavailable', error)
+  }
 }
 
 /**
@@ -692,6 +717,7 @@ export async function listMessagesPage(
         SELECT DISTINCT ON (m.key->>'id')
                m.key, m."pushName", m."messageType", m."messageTimestamp", m.message,
                m."contextInfo"->'mentionedJid' AS mentioned,
+               m."contextInfo"->>'stanzaId' AS "stanzaId",
                ${bestNamed(sql)} AS named, m.id AS "rowId"
         FROM "Message" m
         WHERE m."instanceId" = ${instanceId}
@@ -702,7 +728,7 @@ export async function listMessagesPage(
           ${options.includeReactions ? sql`` : sql`AND m.message->'reactionMessage' IS NULL`}
         ORDER BY m.key->>'id', named DESC, m."messageTimestamp" DESC, "rowId"
       )
-      SELECT key, "pushName", "messageType", "messageTimestamp", message, mentioned,
+      SELECT key, "pushName", "messageType", "messageTimestamp", message, mentioned, "stanzaId",
              COUNT(*) OVER () AS total
       FROM deduped
       ORDER BY ${ordering(sql)}

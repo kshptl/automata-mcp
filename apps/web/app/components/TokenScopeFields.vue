@@ -45,6 +45,8 @@ const chatAxis = computed(() => {
     // A database never renders this section (it has the table axis instead).
     case 'postgres':
       return { title: 'Chats', blurb: 'Which conversations this token can read and reply in.', all: 'All chats', some: 'Only selected chats', search: 'Search conversations', addable: true }
+    case 'imessage':
+      return { title: 'Chats', blurb: 'Which configured iMessage conversations this token may read.', all: 'All configured chats', some: 'Only selected chats', search: 'Search conversations', addable: false }
     case 'imap':
       return { title: 'Folders', blurb: 'Which folders this token can list, search and read emails in. Saving drafts also needs the Drafts folder.', all: 'All folders', some: 'Only selected folders', search: 'Search folders', addable: false }
     default:

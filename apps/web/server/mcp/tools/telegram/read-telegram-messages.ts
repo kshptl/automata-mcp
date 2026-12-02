@@ -18,6 +18,7 @@ import type { TelegramHistory, TelegramMessage } from '~~/server/utils/telegram-
 export default defineKindTool({
   name: 'read-telegram-messages',
   kind: 'telegram',
+  expensive: args => args.includeMedia === true || args.includeImages === true,
   title: 'Read Telegram messages',
   description:
     'Read one page of synced messages from one Telegram chat, newest first. Takes the '
@@ -37,7 +38,12 @@ export default defineKindTool({
     + 'unless `includeService` is set, counted in `serviceMessagesExcluded`. Reactions are '
     + 'counts on a message (`reactions`), never separate messages. A message you sent is '
     + 'marked `fromMe` and carries no `author`. To find a message by what it says, use '
-    + 'search-telegram-messages instead of paging.',
+    + 'search-telegram-messages instead of paging. Set includeMedia to return images, files, polls '
+    + 'and other Telegram media alongside the messages. Use contentIndex to find an inline attachment '
+    + 'and get-telegram-message-content to download any attachment shown as available. '
+    + 'While nextImageOffset is present, repeat the same page and filters '
+    + 'with window.until and imageOffset set to nextImageOffset to retrieve the rest of this page’s '
+    + 'media. Finish these requests before advancing to nextPage.',
   annotations: {
     readOnlyHint: true,
     destructiveHint: false,
@@ -54,9 +60,13 @@ export default defineKindTool({
     topicId: z.number().int().positive().optional().describe('In a forum supergroup, only messages in this topic'),
     includeDeleted: z.boolean().default(false).describe('Include deleted messages as placeholders with no text. Off by default.'),
     includeService: z.boolean().default(false).describe('Include service messages: joins, leaves, pins, title and photo changes. Off by default.'),
+    includeImages: z.boolean().default(false).describe('Return images alongside the messages on this page.'),
+    includeMedia: z.boolean().default(false).describe('Return media details and inline attachments alongside the messages on this page.'),
+    imageOffset: z.number().int().min(0).max(200).default(0).describe('Pass nextImageOffset from a response to fetch the remaining media on that same page.'),
   },
-  handler: async ({ chatId, limit, page, since, until, topicId, includeDeleted, includeService }) => {
+  handler: async ({ chatId, limit, page, since, until, topicId, includeDeleted, includeService, includeImages, includeMedia, imageOffset }) => {
     const { instance, scope } = useMcpAuth()
+    const fetchMedia = includeImages || includeMedia
 
     assertChatAllowed(scope, chatId)
 
@@ -72,7 +82,7 @@ export default defineKindTool({
     // gives: an unpinned upper bound is *now*, which moves between pages.
     const range = {
       since: parseDateBound(since, 'since')?.toISOString(),
-      until: parseDateBound(until, 'until')?.toISOString() ?? (since ? new Date().toISOString() : undefined),
+      until: parseDateBound(until, 'until')?.toISOString() ?? (since || fetchMedia ? new Date().toISOString() : undefined),
     }
 
     const { messages, hasMore, total, excluded } = await listTelegramMessagesPage(instance, {
@@ -89,7 +99,7 @@ export default defineKindTool({
         : undefined,
     ].filter((note): note is string => Boolean(note))
 
-    return {
+    const result = {
       chatId,
       ...(chat.title && { chatTitle: chat.title }),
       page,
@@ -110,6 +120,9 @@ export default defineKindTool({
       ...(notes.length > 0 && { note: notes.join(' ') }),
       messages,
     }
+    return fetchMedia
+      ? withTelegramMedia(result, messages.map(message => ({ ...message, chatId })), imageOffset, !includeMedia)
+      : result
   },
 })
 

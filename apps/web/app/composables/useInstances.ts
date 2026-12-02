@@ -27,6 +27,8 @@ export interface PublicInstanceRow {
    * automatically if nobody pairs it. Absent once paired.
    */
   unpairedRemovalAt?: string
+  /** IMAP only: password or Microsoft sign-in. */
+  imapAuth?: 'password' | 'microsoft'
 }
 
 /**
@@ -77,6 +79,8 @@ export function describeKind(kind: InstanceKind): string {
       return 'WhatsApp account'
     case 'telegram':
       return 'Telegram account'
+    case 'imessage':
+      return 'iMessage account'
     case 'imap':
       return 'mailbox'
     default:

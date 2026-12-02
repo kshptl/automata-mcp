@@ -93,6 +93,7 @@ export type TelegramSearchHit = {
   timestamp: string
   editedAt?: string
   text: string
+  media?: string
 }
 
 /** Whether the deployment's own bridge database is configured. */
@@ -518,7 +519,7 @@ export async function searchTelegramMessages(
   const rows = await guarded('search messages', () => query(sql => sql<Array<MessageDbRow & { chat_id: string, chat_title: string | null }>>`
     SELECT m.chat_id::text AS chat_id, c.title AS chat_title,
            m.message_id::text AS message_id, m.sender_id::text AS sender_id, m.from_me, m.date, m.edit_date,
-           m.text, u.first_name, u.last_name, u.username AS user_username, sc.title AS sender_chat_title
+           m.text, m.media_type, u.first_name, u.last_name, u.username AS user_username, sc.title AS sender_chat_title
     FROM telegram.messages m
     JOIN telegram.chats c ON c.session_id = m.session_id AND c.chat_id = m.chat_id
     LEFT JOIN telegram.users u ON u.session_id = m.session_id AND u.user_id = m.sender_id
@@ -545,6 +546,7 @@ export async function searchTelegramMessages(
       timestamp: row.date.toISOString(),
       ...(row.edit_date && { editedAt: row.edit_date.toISOString() }),
       text: row.text ?? '',
+      ...(row.media_type && { media: row.media_type }),
     })),
   }
 }

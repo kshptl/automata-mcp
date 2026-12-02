@@ -139,6 +139,43 @@ export type BridgeSent = {
   chatId: string
   messageId: number
   date: string
+  requestedReplyToMessageId?: number
+  replyToMessageId?: number
+}
+
+export type TelegramAttachment = {
+  index: number
+  fileId: string
+  mimeType: string
+  name?: string
+  size: number
+}
+
+export type TelegramAttachmentChunk = {
+  index: number
+  offset: number
+  size: number
+  nextOffset?: number
+  data: string
+}
+
+export type TelegramMessageContent = {
+  messageType: string
+  text?: string
+  media?: unknown
+  service?: unknown
+  entities?: unknown
+  attachments: TelegramAttachment[]
+  chunks: TelegramAttachmentChunk[]
+  attachmentErrors?: number[]
+}
+
+type TelegramMessageContentOptions = {
+  attachmentIndex?: number
+  offset?: number
+  fileId?: string
+  inline?: boolean
+  imagesOnly?: boolean
 }
 
 const BRIDGE_REQUEST_DEADLINE_MS = 20_000
@@ -181,7 +218,15 @@ export function createTelegramBridge(creds: TelegramCredentials) {
     reconnect: () => client<BridgeSessionState>(`${session}/reconnect`, { method: 'POST' }),
     logout: () => client<BridgeSessionState>(`${session}/logout`, { method: 'POST' }),
     resolve: (query: string) => client<BridgeResolved>(`${session}/resolve`, { method: 'POST', body: { query } }),
-    send: (chatId: string, text: string) => client<BridgeSent>(`${session}/send`, { method: 'POST', body: { chatId, text } }),
+    image: (chatId: string, messageId: number) => client<{ mimeType: string, size: number, data: string }>(
+      `${session}/image`, { method: 'POST', body: { chatId, messageId } },
+    ),
+    messageContent: (chatId: string, messageId: number, options: TelegramMessageContentOptions) =>
+      client<TelegramMessageContent>(`${session}/message-content`, {
+        method: 'POST', body: { chatId, messageId, ...options },
+      }),
+    send: (chatId: string, text: string, replyToMessageId?: number) =>
+      client<BridgeSent>(`${session}/send`, { method: 'POST', body: { chatId, text, replyToMessageId } }),
     webhook: (url: string, headers: Record<string, string>) => client(`${session}/webhook`, { method: 'PUT', body: { url, headers } }),
   }
 }
@@ -285,7 +330,7 @@ export function relayBridgeError(error: unknown, action: string): never {
     throw createError({ statusCode: 503, message: telegramNotConfiguredMessage(action) })
   }
   const message = (error as { data?: { error?: unknown } } | undefined)?.data?.error
-  if (status !== undefined && [400, 404, 409, 422, 429].includes(status) && typeof message === 'string') {
+  if (status !== undefined && [400, 404, 409, 413, 422, 429, 504].includes(status) && typeof message === 'string') {
     throw createError({ statusCode: status, message })
   }
   console.error(`[telegram] could not ${action}: bridge answered ${status ?? (error as Error | undefined)?.message ?? 'nothing'}`)

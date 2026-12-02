@@ -45,7 +45,10 @@ export const WHATSAPP_INSTRUCTIONS = [
   'pass its full `jid` to `send-text-message`. The person\'s phone number may be unknown to this',
   'connector; say so rather than guessing it from the digits. `list-chats` gives a LID chat a',
   '`phoneNumber` only when WhatsApp has revealed it; quote that when present, and still reply by',
-  'the `jid`.',
+  'the `jid`. To quote a specific message, pass its `id` as `replyToMessageId` and its',
+  '`messageJid` as the recipient. For media, set `includeMedia: true` on read or search.',
+  'Follow `nextMediaOffset` using the same query and window. Fetch an individual attachment',
+  'with `get-whatsapp-message-content` and resume it with `file.nextOffset` when present.',
   '`read-messages` answers with one page, newest first, and says so: when its `hasMore` is true',
   'there are older messages you have not seen, including inside a `since`/`until` range you asked',
   'for. Page with `nextPage` until `hasMore` is false before summarising or reporting on a range,',
@@ -130,8 +133,15 @@ export const TELEGRAM_INSTRUCTIONS = [
   '(`reactions`), never separate messages.',
   '`search-telegram-messages` matches synced text and media captions only, so finding nothing is not',
   'proof a message does not exist. Secret chats are never visible to this connector.',
+  'Set `includeMedia: true` on read or search to get images, files and details such as poll options',
+  'alongside the messages. Set `includeImages: true` to limit attachment bytes to images.',
+  'While `nextImageOffset` is present, repeat the same query with `window.until` and',
+  '`imageOffset` set to `nextImageOffset` to retrieve the remaining media before moving to the next page.',
+  'Use `get-telegram-message-content` to download attachments marked available. For large files,',
+  'repeat the call with the same attachment index and file ID, passing `nextOffset` as `offset`.',
   '`send-telegram-message` sends plain text exactly as written — formatting marks are not',
   'interpreted — and cannot be undone from here. Confirm with the user before sending.',
+  'To reply, use the original message’s chatId and numeric id as replyToMessageId.',
 ].join(' ')
 
 export const IMAP_INSTRUCTIONS = [
@@ -163,4 +173,10 @@ export const IMAP_INSTRUCTIONS = [
   'the owner reviews and sends it from their mail client, so say that it is waiting in Drafts rather',
   'than that it was sent. Pass `replyToEmailId` to thread a reply under an email. Show the user text',
   'they did not dictate before saving it.',
+].join(' ')
+
+export const IMESSAGE_INSTRUCTIONS = [
+  'This token grants read-only access to configured iMessage conversations on one Mac.',
+  'Use list-imessage-chats and pass the returned chatId to the read and search tools.',
+  'Read and search use a bounded recent window from Messages on that Mac. An empty result does not describe older messages.',
 ].join(' ')

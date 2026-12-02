@@ -70,6 +70,8 @@ export interface ChatSummary {
 
 export interface ChatMessage {
   id?: string
+  messageJid?: string
+  replyToMessageId?: string
   fromMe: boolean
   author?: string
   timestamp?: string
@@ -721,11 +723,13 @@ export async function listMessages(
     .filter(({ content }) => !content.noise)
     .map(({ row, content }) => ({
       id: row.key?.id,
+      messageJid: row.key?.remoteJid,
       fromMe: Boolean(row.key?.fromMe),
       sender: senderOf(row),
       timestamp: isoFromEpochSeconds(row.messageTimestamp),
       type: content.type ?? undefined,
       text: previewOf(content.payload),
+      replyToMessageId: stanzaIdOf(row.stanzaId, content.payload),
       editOf: content.editOf,
       unreadable: content.unreadable,
       // The `contextInfo` column stays authoritative — see `MessageRow.mentioned`
@@ -744,11 +748,13 @@ export async function listMessages(
   return {
     messages: drafts.map(draft => ({
       id: draft.id,
+      ...(draft.messageJid && { messageJid: draft.messageJid }),
       fromMe: draft.fromMe,
       author: authorName({ fromMe: draft.fromMe, ...draft.sender }, directory),
       timestamp: draft.timestamp,
       type: draft.type,
       text: directory ? applyMentions(draft.text, draft.mentioned, directory) : draft.text,
+      ...(draft.replyToMessageId && { replyToMessageId: draft.replyToMessageId }),
       ...(draft.editOf && { editOf: draft.editOf }),
       ...(draft.unreadable && { unreadable: draft.unreadable }),
     })),
@@ -1203,7 +1209,7 @@ interface NormalizedMessage {
  * So `total` counts rows this function then discards, and the count is reported
  * rather than subtracted — see `MessagePage`.
  */
-function classifyContent(message: unknown, messageType?: string): NormalizedMessage {
+export function classifyContent(message: unknown, messageType?: string): NormalizedMessage {
   let payload = asRecord(message)
 
   // Nothing to read: the type hint is all there is, and the only hint meaning
@@ -1324,6 +1330,11 @@ function nestedContextInfo(payload: Record<string, any> | undefined): unknown {
   const key = contentTypeOf(payload)
   return asRecord(payload.extendedTextMessage)?.contextInfo
     ?? (key ? asRecord(payload[key])?.contextInfo : undefined)
+}
+
+export function stanzaIdOf(storedId: string | null | undefined, payload?: Record<string, unknown>): string | undefined {
+  const id = storedId ?? asRecord(nestedContextInfo(payload))?.stanzaId
+  return typeof id === 'string' && id ? id : undefined
 }
 
 /**

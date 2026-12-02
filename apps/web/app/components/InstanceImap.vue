@@ -111,6 +111,34 @@ async function saveCredentials() {
   )
 }
 
+// Sign in with Microsoft again, or switch a password mailbox to it.
+const route = useRoute()
+const { data: microsoftInfo } = await useFetch<{ available: boolean }>('/api/oauth/microsoft/available', { server: false })
+const microsoftAvailable = computed(() => Boolean(microsoftInfo.value?.available))
+const isMicrosoft = computed(() => data.value?.instance.imapAuth === 'microsoft')
+
+onMounted(() => {
+  const error = route.query.oauthError
+  if (typeof error === 'string' && error) toast.error('Microsoft sign-in failed', { description: error })
+  else if (route.query.oauth === 'updated') toast.success('Signed in with Microsoft. Existing tokens keep working.')
+  if (route.query.oauthError || route.query.oauth) {
+    navigateTo({ query: { ...route.query, oauthError: undefined, oauth: undefined } }, { replace: true })
+  }
+})
+
+async function signInWithMicrosoft() {
+  await run(
+    async () => {
+      const { url } = await $fetch<{ url: string }>('/api/oauth/microsoft/start', {
+        method: 'POST',
+        body: { mode: 'update', instanceId: id.value },
+      })
+      await navigateTo(url, { external: true })
+    },
+    { failure: 'Could not start the Microsoft sign-in' },
+  )
+}
+
 async function syncNow() {
   const result = await run(
     () => $fetch<{ started: boolean }>(`/api/instances/${id.value}/imap/sync`, { method: 'POST' }),
@@ -264,8 +292,11 @@ async function syncNow() {
         </div>
 
         <div class="flex flex-wrap gap-3">
+          <Button v-if="microsoftAvailable && !editing" variant="outline" :disabled="busy" @click="signInWithMicrosoft">
+            {{ isMicrosoft ? 'Sign in with Microsoft again' : 'Switch to Sign in with Microsoft' }}
+          </Button>
           <Button v-if="!editing" variant="outline" :disabled="busy" @click="editing = true">
-            Change credentials
+            {{ isMicrosoft ? 'Use an IMAP password instead' : 'Change credentials' }}
           </Button>
           <Button variant="outline" :disabled="busy" @click="syncNow">
             Sync now

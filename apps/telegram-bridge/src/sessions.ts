@@ -4,6 +4,8 @@ import type { BridgeConfig } from './config.ts'
 import { digestsEqual, hashKey, mintKey, seal, sessionContext, unseal, webhookContext } from './crypto.ts'
 import type { Sql } from './db.ts'
 import { HttpError, describeError, telegramNotConfigured } from './http-error.ts'
+import { downloadMessageImage } from './image.ts'
+import { readMessageContent, type MessageContentOptions } from './message-content.ts'
 import { SessionLocks } from './locks.ts'
 import { chatRow, entityId, inputPeerFor, markedId, usersOf } from './sync/convert.ts'
 import { type ChatListing, SyncStore } from './sync/store.ts'
@@ -557,8 +559,8 @@ export class SessionManager {
    * Send plain text. Formatting is **never** parsed: text written by a model goes
    * out exactly as written, not reinterpreted as Markdown.
    */
-  async send(id: string, chatId: string, text: string): Promise<{ chatId: string, messageId: number, date: string }> {
-    await this.row(id)
+  async send(id: string, chatId: string, text: string, replyToMessageId?: number) {
+    const row = await this.row(id)
     const rt = this.runtime(id)
     const client = this.connectedClient(rt)
     const store = new SyncStore(this.sql, id)
@@ -568,20 +570,91 @@ export class SessionManager {
       throw new HttpError(409, `This group was upgraded to a supergroup. Send to ${chat.migrated_to} instead.`)
     }
     const accessHash = chat?.access_hash ?? (BigInt(chatId) > 0n ? await store.userAccessHash(chatId) : null)
-    const peer = chat || accessHash ? inputPeerFor(chatId, accessHash) : undefined
+    const peer = chatId === row.me_id
+      ? new Api.InputPeerSelf()
+      : chat || accessHash ? inputPeerFor(chatId, accessHash) : undefined
     if (!peer) {
       throw new HttpError(404, 'This chat is not known to the bridge. List chats, or resolve the user first.')
     }
 
     let message: Api.Message
     try {
-      message = await client.sendMessage(peer, { message: text, parseMode: false })
+      let replyTo: Api.InputReplyToMessage | undefined
+      if (replyToMessageId !== undefined) {
+        if (!chat || !await store.hasLiveMessage(chatId, replyToMessageId)) {
+          throw new HttpError(404, 'No live synced message has that ID in the destination chat. Nothing was sent.')
+        }
+        const target = await this.liveMessage(client, peer, chatId, replyToMessageId)
+        const header = target.replyTo
+        const topicId = header instanceof Api.MessageReplyHeader && header.forumTopic
+          ? header.replyToTopId ?? header.replyToMsgId
+          : undefined
+        replyTo = new Api.InputReplyToMessage({
+          replyToMsgId: target.id,
+          ...(topicId !== undefined && topicId !== 1 && topicId !== target.id && { topMsgId: topicId }),
+        })
+      }
+      message = await client.sendMessage(peer, { message: text, parseMode: false, replyTo })
     }
     catch (error) {
       throw toHttpError(error)
     }
     await rt.sync?.saveMessages([message])
-    return { chatId, messageId: message.id, date: new Date(message.date * 1000).toISOString() }
+    return {
+      chatId,
+      messageId: message.id,
+      date: new Date(message.date * 1000).toISOString(),
+      ...(replyToMessageId !== undefined && { requestedReplyToMessageId: replyToMessageId }),
+      ...(message.replyTo instanceof Api.MessageReplyHeader && message.replyTo.replyToMsgId !== undefined
+        && { replyToMessageId: message.replyTo.replyToMsgId }),
+    }
+  }
+
+  async image(id: string, chatId: string, messageId: number) {
+    return this.withMessage(id, chatId, messageId, async (client, message) => {
+      if (!(message instanceof Api.Message)) throw new HttpError(422, 'This message has no downloadable image.')
+      return downloadMessageImage(client, message)
+    })
+  }
+
+  async messageContent(id: string, chatId: string, messageId: number, options: MessageContentOptions) {
+    return this.withMessage(id, chatId, messageId, (client, message) => readMessageContent(client, message, options))
+  }
+
+  private async withMessage<T>(
+    id: string,
+    chatId: string,
+    messageId: number,
+    read: (client: TelegramClient, message: Api.Message | Api.MessageService) => Promise<T>,
+  ): Promise<T> {
+    const row = await this.row(id)
+    const store = new SyncStore(this.sql, id)
+    const chat = await store.chat(chatId)
+    if (!chat || !await store.hasLiveMessage(chatId, messageId)) {
+      throw new HttpError(404, 'No synced Telegram message has this ID in the specified chat.')
+    }
+
+    const accessHash = chat.access_hash ?? (BigInt(chatId) > 0n ? await store.userAccessHash(chatId) : null)
+    const peer = chatId === row.me_id ? new Api.InputPeerSelf() : inputPeerFor(chatId, accessHash)
+    if (!peer) throw new HttpError(404, 'The bridge has no Telegram access information for this chat.')
+
+    const client = this.connectedClient(this.runtime(id))
+    try {
+      return await read(client, await this.liveMessage(client, peer, chatId, messageId))
+    }
+    catch (error) {
+      if (error instanceof HttpError) throw error
+      throw toHttpError(error)
+    }
+  }
+
+  private async liveMessage(client: TelegramClient, peer: Api.TypeInputPeer, chatId: string, messageId: number) {
+    const [message]: unknown[] = await withTimeout(client.getMessages(peer, { ids: messageId }), 8_000)
+    if (!(message instanceof Api.Message || message instanceof Api.MessageService)
+      || message.id !== messageId || markedId(message.peerId) !== chatId) {
+      throw new HttpError(404, 'Telegram could not find this message in the specified chat.')
+    }
+    return message
   }
 
   // ── lifecycle ──────────────────────────────────────────────────────────────

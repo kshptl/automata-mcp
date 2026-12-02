@@ -36,6 +36,7 @@ const startsReadOnly = computed(() => {
   switch (props.kind) {
     case 'postgres':
     case 'imap':
+    case 'imessage':
       return true
     case 'whatsapp':
     case 'telegram':
@@ -71,7 +72,8 @@ function initialScope(): TokenScope {
     case 'telegram':
       return openScope()
     case 'postgres':
-    case 'imap': {
+    case 'imap':
+    case 'imessage': {
       const readTools = (toolCatalogue.value?.tools ?? []).filter(t => t.readOnly).map(t => t.name)
       return readOnlyScope(readTools)
     }
@@ -324,6 +326,9 @@ function statusOf(token: TokenRow) {
           <template v-else-if="kind === 'telegram'">
             This account is not connected, so tokens cannot send or read anything
             until it is linked again. You can still revoke them.
+          </template>
+          <template v-else-if="kind === 'imessage'">
+            The Mac is unavailable. You can still manage or revoke tokens.
           </template>
           <template v-else-if="kind === 'imap'">
             This mailbox is not syncing, so tokens see only what was synced
