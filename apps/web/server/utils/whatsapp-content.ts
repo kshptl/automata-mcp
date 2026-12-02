@@ -214,3 +214,43 @@ export async function withWhatsAppContent(result: Record<string, unknown>, refs:
   }
   return render({ ...result, messageContent, ...(next < refs.length && { nextMediaOffset: next }) }, blocks)
 }
+
+
+/**
+ * One message's picture as an MCP image block: the full image when it is a
+ * viewable image under the inline limit, else the JPEG thumbnail WhatsApp
+ * stores in the payload (videos, documents, link previews), which needs no
+ * download and works while the account is disconnected.
+ */
+export async function whatsappImage(ref: Reference) {
+  const { instance, scope } = useMcpAuth()
+  assertChatAllowed(scope, ref.jid)
+  const [row] = await whatsappMessageRecords(instance, [ref])
+  if (!row) throw createError({ statusCode: 404, message: 'No synced WhatsApp message has that ID in this chat.' })
+  const { content, payload } = describe(row)
+  const body = object(payload[content.type ?? ''])
+  const thumbnail = typeof body.jpegThumbnail === 'string' && body.jpegThumbnail.length ? body.jpegThumbnail : undefined
+  const file = content.file
+  if (file && INLINE_IMAGES.has(file.mimeType) && (file.size === undefined || file.size <= INLINE_BYTES)) {
+    try {
+      const { data, mimeType } = await download(row, payload, file)
+      if (INLINE_IMAGES.has(mimeType) && data.length <= INLINE_BYTES) {
+        return render({ ...ref, type: content.type, mimeType, size: data.length, ...content.details },
+          [{ type: 'image', mimeType, data: data.toString('base64') }])
+      }
+    }
+    catch (error) {
+      if (!thumbnail) {
+        throw createError({ statusCode: 404, message: 'WhatsApp could not deliver this image. Older media expires on WhatsApp\'s servers, '
+          + 'and downloads also fail while the account is disconnected.', cause: error })
+      }
+    }
+  }
+  if (thumbnail) {
+    return render({ ...ref, type: content.type, thumbnail: true, mimeType: 'image/jpeg', ...(file && { file }), ...content.details },
+      [{ type: 'image', mimeType: 'image/jpeg', data: thumbnail }])
+  }
+  throw createError({ statusCode: 422, message: content.status === 'view_once'
+    ? 'This is a view-once message, which cannot be retrieved.'
+    : 'This message has no image or preview thumbnail. Use get-whatsapp-message-content for other attachments.' })
+}
