@@ -1,5 +1,5 @@
 import QRCode from 'qrcode'
-import { Api, Logger, TelegramClient, sessions } from 'teleproto'
+import { Api, Logger, TelegramClient, client as teleproto, sessions } from 'teleproto'
 import type { BridgeConfig } from './config.ts'
 import { digestsEqual, hashKey, mintKey, seal, sessionContext, unseal, webhookContext } from './crypto.ts'
 import type { Sql } from './db.ts'
@@ -7,8 +7,9 @@ import { HttpError, describeError, telegramNotConfigured } from './http-error.ts
 import { downloadMessageImage } from './image.ts'
 import { readMessageContent, type MessageContentOptions } from './message-content.ts'
 import { SessionLocks } from './locks.ts'
+import { type MediaInfo, formatBytes, mediaInfoOf } from './media.ts'
 import { chatRow, entityId, inputPeerFor, markedId, usersOf } from './sync/convert.ts'
-import { type ChatListing, SyncStore } from './sync/store.ts'
+import { type BackfillStop, type ChatListing, SyncStore } from './sync/store.ts'
 import { type BackfillOptions, SessionSync, type SyncStatus, heapMb } from './sync/syncer.ts'
 import { deliverWebhook } from './webhook.ts'
 
@@ -55,11 +56,17 @@ export interface SessionState {
   heldElsewhere: boolean
   me?: { id: string, username?: string, name?: string, phone?: string }
   lastError?: string
-  stats: { chats: number, messages: number }
+  /**
+   * Absent when the caller asked for none (`?counts=0`) or when they could not
+   * be read in time and none were read before — unknown, never 0 (#224).
+   * `asOf` is when they were read: up to COUNTS_TTL_MS old, or older when the
+   * latest read was slow or failed.
+   */
+  stats?: { chats: number, messages: number, asOf: string }
   sync: SyncStatus & {
     dialogsSyncedAt?: string
-    /** Chats whose older history is still to be fetched. */
-    pendingBackfill: number
+    /** Chats whose older history is still to be fetched. Absent with `stats`. */
+    pendingBackfill?: number
     /**
      * How many days back this session's backfill reaches: the lower of the
      * deployment's `TELEGRAM_BACKFILL_DAYS` and the cap set when pairing started.
@@ -89,6 +96,24 @@ interface SessionCounts {
   /** Chats whose older history is still to be fetched. */
   pending: number
 }
+
+interface ReadCounts {
+  /** When the read started. */
+  at: number
+  value: SessionCounts
+}
+
+interface CountsEntry {
+  /** The last counts read, kept past COUNTS_TTL_MS so a slow read can answer with them. */
+  last?: ReadCounts
+  /** The read in progress, shared by every caller. Never rejects. */
+  pending?: Promise<ReadCounts | undefined>
+  /** When a slow or failed read was last logged. */
+  loggedAt?: number
+}
+
+/** What `state` does about counts: reuse within the TTL, read now, or skip them. */
+export type CountsMode = 'cached' | 'fresh' | 'skip'
 
 export interface PairingQr {
   /** `tg://login?token=…` — what the QR code encodes. As sensitive as the image. */
@@ -163,12 +188,21 @@ const HEARTBEAT_MS = 30_000
 const PROBE_TIMEOUT_MS = 20_000
 const DISPOSE_TIMEOUT_MS = 10_000
 /**
- * How long `state` reuses a session's chat, message and backfill counts (#183).
- * The message count reads the session's whole live-message index; the dashboard
- * polls every 15 s and the pairing screen every 2 s, neither for a number that
- * must be to the second.
+ * How long `state` reuses a session's chat, message and backfill counts (#183,
+ * #224). The message count reads the session's whole live-message index; on a
+ * busy session it was the largest single source of reads on the database. Past
+ * this the cached counts are still served while a read refreshes them in the
+ * background. Five minutes, WhatsApp's figure.
  */
-const COUNTS_TTL_MS = 30_000
+const COUNTS_TTL_MS = 5 * 60_000
+/**
+ * How long `state` waits for counts it has to read. Past it, `state` answers
+ * with the last counts read, or none: a slow count must never fail, or hold up,
+ * the status read (#224). The read itself carries on and fills the cache.
+ */
+const COUNTS_DEADLINE_MS = 2_000
+/** A slow or failed count is logged at most this often per session. */
+const COUNTS_LOG_INTERVAL_MS = 60_000
 /**
  * A running client that has not answered for this long is dropped and built
  * again. Longer than teleproto's own retry budget (`connectionRetries: 5`, about
@@ -201,12 +235,24 @@ const REVOKED = new Set([
 const NOT_FOUND = new Set(['USERNAME_NOT_OCCUPIED', 'USERNAME_INVALID', 'PHONE_NOT_OCCUPIED'])
 
 export class SessionManager {
+  /** Media downloads running now; see `media`. */
+  private mediaInFlight = 0
+  /**
+   * Telegram requests a cut-off download stopped waiting for but which have not
+   * settled yet. Each keeps its session's one place (`mediaBySession`) until it
+   * settles, so cancelling over and over cannot pile up live requests; they no
+   * longer count against the bridge-wide limit, which one account's abandoned
+   * requests must not be able to fill.
+   */
+  private mediaAbandoned = 0
+  /** Downloads running now per session, so one account cannot hold every slot. */
+  private readonly mediaBySession = new Map<string, number>()
   private readonly sql: Sql
   private readonly config: BridgeConfig
   private readonly locks: SessionLocks
   private readonly runtimes = new Map<string, Runtime>()
-  /** Per-session counts for `state`, shared while in flight. See COUNTS_TTL_MS. */
-  private readonly counts = new Map<string, { at: number, value: Promise<SessionCounts> }>()
+  /** Per-session counts for `state`. See `sessionCounts`. */
+  private readonly counts = new Map<string, CountsEntry>()
   private heartbeat: NodeJS.Timeout | undefined
   private ticking = false
   private stopping = false
@@ -288,16 +334,19 @@ export class SessionManager {
   }
 
   /**
-   * The session's state. Its counts may be up to COUNTS_TTL_MS old unless
-   * `freshCounts` is set; everything else is read now.
+   * The session's state, everything but the counts read now. Counts per
+   * `counts`: `cached` (default) may be older than COUNTS_TTL_MS, `fresh` reads
+   * them now, `skip` leaves them out — health checks never use them. Either way
+   * a slow or failed count only leaves `stats` stale or absent (#224).
    */
-  async state(id: string, options: { freshCounts?: boolean } = {}): Promise<SessionState> {
-    const [row, counts] = await Promise.all([this.row(id), this.sessionCounts(id, options.freshCounts === true)])
+  async state(id: string, options: { counts?: CountsMode } = {}): Promise<SessionState> {
+    const mode = options.counts ?? 'cached'
+    const [row, counts] = await Promise.all([
+      this.row(id),
+      mode === 'skip' ? undefined : this.sessionCounts(id, mode === 'fresh'),
+    ])
     const rt = this.runtime(id)
-    return describe(rt, row, this.config.telegram !== undefined, {
-      chats: counts.chats,
-      messages: counts.messages,
-    }, counts.pending, this.backfillFor(row).days)
+    return describe(rt, row, this.config.telegram !== undefined, counts, this.backfillFor(row).days)
   }
 
   /**
@@ -307,7 +356,8 @@ export class SessionManager {
    * away from by hand.
    */
   async qr(id: string): Promise<{ state: SessionState, qr?: PairingQr }> {
-    const state = await this.state(id)
+    // Polled every two seconds by the pairing screen, which shows no counts.
+    const state = await this.state(id, { counts: 'skip' })
     return { state, qr: this.runtimes.get(id)?.pairing?.qr }
   }
 
@@ -556,29 +606,34 @@ export class SessionManager {
   }
 
   /**
+   * Fetch up to another `TELEGRAM_BACKFILL_MAX_PER_CHAT` older messages for one
+   * chat whose history stopped at that count. Stored, then picked up by the
+   * session's backfill in its usual order and at its usual pace — no Telegram
+   * request is made here, so it works while disconnected and resumes on connect.
+   *
+   * The day limit is untouched: a chat that reaches it stops there (`days`)
+   * however much more it was given. Refusals carry a `code` the app branches on:
+   * `chat_unknown`, `backfill_not_stopped` (still fetching, or stopped for a
+   * reason more messages cannot lift — `stopped` says which).
+   */
+  async extendBackfill(id: string, chatId: string): Promise<{ chatId: string, count: number, limit: number }> {
+    await this.row(id)
+    const more = this.config.backfill.maxPerChat
+    const result = await new SyncStore(this.sql, id).extendBackfill(chatId, more)
+    if (!result) throw new HttpError(404, 'This chat is not synced for this account.', 'chat_unknown')
+    if (!result.extended) {
+      throw new HttpError(409, extendRefusal(result.stopped), 'backfill_not_stopped')
+    }
+    this.runtimes.get(id)?.sync?.wakeBackfill()
+    return { chatId, count: result.count, limit: result.limit ?? result.count + more }
+  }
+
+  /**
    * Send plain text. Formatting is **never** parsed: text written by a model goes
    * out exactly as written, not reinterpreted as Markdown.
    */
   async send(id: string, chatId: string, text: string, replyToMessageId?: number) {
-    const row = await this.row(id)
-    const rt = this.runtime(id)
-    const client = this.connectedClient(rt)
-    const store = new SyncStore(this.sql, id)
-
-    const chat = await store.chat(chatId)
-    if (chat?.migrated_to) {
-      throw new HttpError(409, `This group was upgraded to a supergroup. Send to ${chat.migrated_to} instead.`)
-    }
-    const accessHash = chat?.access_hash ?? (BigInt(chatId) > 0n ? await store.userAccessHash(chatId) : null)
-    const peer = chatId === row.me_id
-      ? new Api.InputPeerSelf()
-      : chat || accessHash ? inputPeerFor(chatId, accessHash) : undefined
-    if (!peer) {
-      throw new HttpError(404, 'This chat is not known to the bridge. List chats, or resolve the user first.')
-    }
-
-    let message: Api.Message
-    try {
+    const sent = await this.sendTo(id, chatId, async (client, peer, chat, store) => {
       let replyTo: Api.InputReplyToMessage | undefined
       if (replyToMessageId !== undefined) {
         if (!chat || !await store.hasLiveMessage(chatId, replyToMessageId)) {
@@ -594,9 +649,70 @@ export class SessionManager {
           ...(topicId !== undefined && topicId !== 1 && topicId !== target.id && { topMsgId: topicId }),
         })
       }
-      message = await client.sendMessage(peer, { message: text, parseMode: false, replyTo })
+      return client.sendMessage(peer, { message: text, parseMode: false, replyTo })
+    })
+    return {
+      chatId: sent.chatId,
+      messageId: sent.messageId,
+      date: sent.date,
+      ...(replyToMessageId !== undefined && { requestedReplyToMessageId: replyToMessageId }),
+      ...(sent.replyToMessageId !== undefined && { replyToMessageId: sent.replyToMessageId }),
+    }
+  }
+
+  /**
+   * One photo with an optional caption. The bytes were checked by the app
+   * (JPEG or PNG, size-capped); the file name's extension is what makes
+   * teleproto upload it as a photo rather than a document (`utils.isImage`).
+   * The caption is never parsed for formatting, like a text send.
+   */
+  async sendPhoto(
+    id: string,
+    chatId: string,
+    image: Buffer,
+    mimeType: 'image/jpeg' | 'image/png',
+    caption: string,
+  ): Promise<{ chatId: string, messageId: number, date: string }> {
+    const name = mimeType === 'image/png' ? 'image.png' : 'image.jpg'
+    const { replyToMessageId: _, ...sent } = await this.sendTo(id, chatId, (client, peer) => client.sendFile(peer, {
+      file: new teleproto.uploads.CustomFile(name, image.length, '', image),
+      caption,
+      parseMode: false,
+      forceDocument: false,
+    }))
+    return sent
+  }
+
+  /** Resolve a known chat to a peer, run one send, store the sent message. */
+  private async sendTo(
+    id: string,
+    chatId: string,
+    sendWith: (
+      client: TelegramClient,
+      peer: Api.TypeInputPeer,
+      chat: Awaited<ReturnType<SyncStore['chat']>>,
+      store: SyncStore,
+    ) => Promise<Api.Message>,
+  ): Promise<{ chatId: string, messageId: number, date: string, replyToMessageId?: number }> {
+    const row = await this.row(id)
+    const rt = this.runtime(id)
+    const client = this.connectedClient(rt)
+    const store = new SyncStore(this.sql, id)
+
+    // Saved Messages: the account's own chat, which has no chat row of its own to resolve.
+    const { chat, peer } = chatId === row.me_id
+      ? { chat: await store.chat(chatId), peer: new Api.InputPeerSelf() as Api.TypeInputPeer }
+      : await peerFor(store, chatId)
+    if (chat?.migrated_to) {
+      throw new HttpError(409, `This group was upgraded to a supergroup. Send to ${chat.migrated_to} instead.`)
+    }
+
+    let message: Api.Message
+    try {
+      message = await sendWith(client, peer, chat, store)
     }
     catch (error) {
+      if (error instanceof HttpError) throw error
       throw toHttpError(error)
     }
     await rt.sync?.saveMessages([message])
@@ -604,7 +720,6 @@ export class SessionManager {
       chatId,
       messageId: message.id,
       date: new Date(message.date * 1000).toISOString(),
-      ...(replyToMessageId !== undefined && { requestedReplyToMessageId: replyToMessageId }),
       ...(message.replyTo instanceof Api.MessageReplyHeader && message.replyTo.replyToMsgId !== undefined
         && { replyToMessageId: message.replyTo.replyToMsgId }),
     }
@@ -655,6 +770,267 @@ export class SessionManager {
       throw new HttpError(404, 'Telegram could not find this message in the specified chat.')
     }
     return message
+  }
+
+  /**
+   * Stream the file one message carries, chunk by chunk, straight to the caller.
+   * Nothing is written to disk or to the database, and the file is never held
+   * whole: only the chunk in flight is in memory.
+   *
+   * The message is fetched **through the chat** and then checked to belong to
+   * it: private chats and basic groups share one message-id counter per
+   * account, so an id alone could name a message in another chat. A file over
+   * `maxBytes` is refused from its reported size before anything is sent (413,
+   * with the size), and cut off if the bytes pass it anyway.
+   *
+   * One signal bounds the whole operation from entry: the caller disconnecting
+   * (already, or later), the deadline, or the cap. The download slot is held
+   * until the stream ends or is cut off.
+   */
+  async media(id: string, chatId: string, messageId: number, maxBytes: number, signal: AbortSignal): Promise<{
+    headers: Record<string, string>
+    chunks: AsyncIterable<Buffer>
+    signal: AbortSignal
+  }> {
+    // A download holds a Telegram connection's attention for its duration, in a
+    // process every linked account shares: a few at a time, the rest refused.
+    // Only live downloads count here. A request abandoned mid-download holds
+    // its own session's place until it settles (`holdAbandoned`), but not the
+    // bridge-wide one: otherwise a couple of accounts that keep cancelling
+    // could block media for every account for up to ten minutes.
+    if (this.mediaInFlight >= this.config.mediaDownloads) {
+      throw new HttpError(429, 'Too many file downloads are in progress on the bridge. Try again in a few seconds.')
+    }
+    if ((this.mediaBySession.get(id) ?? 0) >= MEDIA_DOWNLOADS_PER_SESSION) {
+      throw new HttpError(429, 'Another file download for this account is still in progress (a cancelled one may still be finishing). Try again shortly.')
+    }
+    this.mediaInFlight++
+    this.mediaBySession.set(id, (this.mediaBySession.get(id) ?? 0) + 1)
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      this.mediaInFlight--
+      this.leaveSession(id)
+    }
+    let handedOff = false
+    try {
+      const overCap = new AbortController()
+      const stop = AbortSignal.any([signal, AbortSignal.timeout(MEDIA_DOWNLOAD_DEADLINE_MS), overCap.signal])
+      const stopped = () => overCap.signal.aborted
+        ? new HttpError(413, `This file is over the ${formatBytes(maxBytes)} this connector fetches.`)
+        : new HttpError(504, 'Downloading the file from Telegram took too long, or the caller went away.')
+      const { client, message, info } = await this.locateMedia(id, chatId, messageId, maxBytes, stop, stopped)
+      const abandon = (work: Promise<unknown>) => this.holdAbandoned(id, work, client)
+
+      const headers: Record<string, string> = {
+        'content-type': info.mimeType,
+        'x-media-type': info.mediaType,
+        ...(info.fileName && { 'x-media-file-name': encodeURIComponent((info.fileName as string & { toWellFormed(): string }).toWellFormed()) }),
+        ...(info.size !== undefined && { 'x-media-size': String(info.size) }),
+      }
+      const chunks = (async function* () {
+        let sent = 0
+        // teleproto checks `signal` only between chunk requests and gives a
+        // chunk request no timeout of its own; one stalled request would
+        // outlive the deadline and the caller. So every wait for a chunk is
+        // bounded by `stop` too: on abort this stream ends at once, and the
+        // request it stops waiting for keeps a place in the download limit
+        // until it settles (`holdAbandoned`).
+        let iterator: AsyncIterator<Buffer> | undefined
+        try {
+          // Made inside the try, so even a synchronous failure here gives the slot back.
+          iterator = client.iterDownload(message, { signal: stop, requestSize: 512 * 1024 })[Symbol.asyncIterator]()
+          for (;;) {
+            // Never start another Telegram request for a caller already gone.
+            if (stop.aborted) throw stopped()
+            const step = await untilAborted(iterator.next(), stop, stopped, abandon)
+            if (step.done) break
+            sent += step.value.length
+            if (sent > maxBytes) {
+              overCap.abort()
+              throw stopped()
+            }
+            // Past an exact size is as wrong as short of it, and must fail
+            // before the extra bytes go out, not after.
+            if (info.size !== undefined && sent > info.size) {
+              throw new HttpError(502, 'Telegram sent more than the file\'s size.')
+            }
+            yield step.value
+          }
+          // teleproto's loop may simply stop on an aborted signal rather than
+          // throw: a stream cut short must never end as if the file were whole.
+          if (stop.aborted) throw stopped()
+          // Nor may a short read: teleproto takes any short chunk as the end of
+          // the file. A document's size, and a photo size's, is exact: hold it to it.
+          if (info.size !== undefined && sent !== info.size) {
+            throw new HttpError(502, 'Telegram ended the file early.')
+          }
+        }
+        catch (error) {
+          if (stop.aborted) throw stopped()
+          throw error instanceof HttpError ? error : toHttpError(error)
+        }
+        finally {
+          release()
+          // Not awaited: it queues behind a request that may still be pending.
+          iterator?.return?.(undefined).catch(() => {})
+        }
+      })()
+      handedOff = true
+      return { headers, chunks, signal: stop }
+    }
+    finally {
+      if (!handedOff) release()
+    }
+  }
+
+  /**
+   * Keep a place in the download limit for work nobody waits for any more,
+   * until it settles — so repeated cancels cannot pile up live requests. The
+   * account's own place is kept too, so cancelling cannot let one account hold
+   * every slot. The place is only ever given back by the work settling, never
+   * on a timer: releasing it while the work runs is the pile-up this prevents.
+   *
+   * A Telegram request (`telegram`, given the client it was made on) normally
+   * settles: teleproto ends every pending request with Telegram's answer, or,
+   * when the connection drops, rejects it (reconnect failed) or sends it again
+   * (reconnected) to be answered then. One Telegram leaves unanswered on a
+   * connection that stays up gets a **hard ceiling on its life**:
+   * - logged after `MEDIA_ABANDONED_WARN_MS`;
+   * - after `MEDIA_ABANDONED_CEILING_MS`, the client it was made on is torn
+   *   down — through `reconnect` while the session still runs it (state saved,
+   *   session resumed), or directly when it does not or that path fails before
+   *   reaching it (a lock or database read): teleproto's `disconnect` closes
+   *   every sender of the client and rejects their pending requests, which
+   *   settles this one and gives the place back;
+   * - still pending `MEDIA_ABANDONED_TEARDOWN_GRACE_MS` after that, it is
+   *   logged as an error and keeps its place: the bridge fails closed rather
+   *   than lose count of a live request (a restart clears it).
+   * Other work (a database read while locating the message) is only logged:
+   * reconnecting Telegram cannot end it, and the database's own timeouts do.
+   */
+  private holdAbandoned(sessionId: string, work: Promise<unknown>, telegram?: TelegramClient): void {
+    this.mediaAbandoned++
+    this.mediaBySession.set(sessionId, (this.mediaBySession.get(sessionId) ?? 0) + 1)
+    const timers: NodeJS.Timeout[] = []
+    const after = (ms: number, run: () => void) => {
+      const timer = setTimeout(run, ms)
+      timer.unref?.()
+      timers.push(timer)
+    }
+    let held = true
+    const free = () => {
+      if (!held) return
+      held = false
+      for (const timer of timers) clearTimeout(timer)
+      this.mediaAbandoned--
+      this.leaveSession(sessionId)
+    }
+    after(MEDIA_ABANDONED_WARN_MS, () => {
+      console.warn(`[media] ${sessionId}: an abandoned download ${telegram ? 'request to Telegram' : 'step'} has been pending for ${MEDIA_ABANDONED_WARN_MS / 1000}s; it keeps its place in the download limit until it settles`)
+    })
+    if (telegram) {
+      after(MEDIA_ABANDONED_CEILING_MS, () => {
+        console.error(`[media] ${sessionId}: an abandoned Telegram download request is still unanswered after ${MEDIA_ABANDONED_CEILING_MS / 60_000} min; tearing down its client to end it`)
+        this.endClientRequests(sessionId, telegram, () => held)
+          .catch(error => console.error(`[media] ${sessionId}: ending an unanswered download request failed: ${describeError(error)}`))
+          // Counted from when the teardown attempt is over, however long it took.
+          .finally(() => {
+            if (!held) return
+            after(MEDIA_ABANDONED_TEARDOWN_GRACE_MS, () => {
+              if (held) console.error(`[media] ${sessionId}: an abandoned Telegram download request is still pending after its client was torn down; it keeps its place in the download limit (restart the bridge to clear it)`)
+            })
+          })
+      })
+    }
+    work.then(free, free)
+  }
+
+  /**
+   * Tear down `client`, which rejects every request pending on it. While the
+   * session still runs it, through `reconnect` first, so state is saved and the
+   * session comes back — but given only `MEDIA_TEARDOWN_RECONNECT_MS`, since
+   * that path waits on a lock, database reads and any connect in progress, any
+   * of which can stall. Then, while the request is still pending (`stillHeld`),
+   * `client.disconnect()` directly, whatever `reconnect` did: it needs no
+   * database, closes every sender of the client (other data centres' too, which
+   * a dispose that timed out may have left), and is safe to repeat. A
+   * `reconnect` still running carries on and resumes the session.
+   */
+  private async endClientRequests(sessionId: string, client: TelegramClient, stillHeld: () => boolean): Promise<void> {
+    if (this.runtimes.get(sessionId)?.client === client) {
+      let timer: NodeJS.Timeout | undefined
+      const outcome = await Promise.race([
+        this.reconnect(sessionId).then(() => 'reconnected' as const, (error: unknown) => {
+          console.error(`[media] ${sessionId}: reconnect to end an unanswered download request failed: ${describeError(error)}`)
+          return 'failed' as const
+        }),
+        new Promise<'slow'>((resolve) => {
+          timer = setTimeout(() => resolve('slow'), MEDIA_TEARDOWN_RECONNECT_MS)
+          timer.unref?.()
+        }),
+      ])
+      clearTimeout(timer)
+      if (outcome === 'slow') console.error(`[media] ${sessionId}: reconnect to end an unanswered download request is taking over ${MEDIA_TEARDOWN_RECONNECT_MS / 1000}s; disconnecting the client directly`)
+    }
+    if (stillHeld()) {
+      // Bounded like `destroyClient`, so a hung disconnect still lets the
+      // caller arm its "still pending after teardown" log.
+      await withTimeout(client.disconnect(), DISPOSE_TIMEOUT_MS)
+        .catch(error => console.error(`[media] ${sessionId}: disconnecting the client failed: ${describeError(error)}`))
+    }
+  }
+
+  private leaveSession(sessionId: string): void {
+    const left = (this.mediaBySession.get(sessionId) ?? 1) - 1
+    if (left > 0) this.mediaBySession.set(sessionId, left)
+    else this.mediaBySession.delete(sessionId)
+  }
+
+  /** The message and its media, found through the chat, every await bounded by `stop`. */
+  private async locateMedia(
+    id: string,
+    chatId: string,
+    messageId: number,
+    maxBytes: number,
+    stop: AbortSignal,
+    stopped: () => Error,
+  ): Promise<{ client: TelegramClient, message: Api.Message, info: MediaInfo }> {
+    // A database read only holds its place; a Telegram request also gets the
+    // ceiling that tears its client down (`holdAbandoned`).
+    const bounded = <T>(work: Promise<T>): Promise<T> => untilAborted(work, stop, stopped, w => this.holdAbandoned(id, w))
+
+    await bounded(this.row(id))
+    const rt = this.runtime(id)
+    const client = this.connectedClient(rt)
+    const store = new SyncStore(this.sql, id)
+    const boundedTelegram = <T>(work: Promise<T>): Promise<T> => untilAborted(work, stop, stopped, w => this.holdAbandoned(id, w, client))
+
+    const { peer } = await peerFor(store, chatId, bounded)
+
+    let message: Api.Message | undefined
+    try {
+      const [found] = await boundedTelegram(client.getMessages(peer, { ids: [messageId] }))
+      message = found instanceof Api.Message ? found : undefined
+    }
+    catch (error) {
+      if (error instanceof HttpError) throw error
+      throw toHttpError(error)
+    }
+    if (!message || markedId(message.peerId) !== chatId) {
+      throw new HttpError(404, 'No message with this id in this chat.', 'message_not_found')
+    }
+
+    const info = mediaInfoOf(message.media)
+    if (!info) {
+      throw new HttpError(422, 'This message carries no downloadable file (self-destructing media is not downloadable).')
+    }
+    if (info.size !== undefined && info.size > maxBytes) {
+      throw new HttpError(413, `This file is ${formatBytes(info.size)}, over the ${formatBytes(maxBytes)} this connector fetches.`, undefined, { size: info.size })
+    }
+    if (stop.aborted) throw stopped()
+    return { client, message, info }
   }
 
   // ── lifecycle ──────────────────────────────────────────────────────────────
@@ -718,6 +1094,10 @@ export class SessionManager {
       rt.revoked = false
       rt.lastError = undefined
       clearRetry(rt)
+      // Counts read before the link (0 / 0, from the dashboard shown while the
+      // connection sat unlinked) would otherwise be served for COUNTS_TTL_MS
+      // while sync fills the tables (#363). The next `state` waits for a read.
+      this.counts.delete(rt.id)
       console.info(`[sessions] ${rt.id}: linked`)
       void sync.start()
     }
@@ -939,7 +1319,7 @@ export class SessionManager {
 
   private async row(id: string): Promise<SessionRow> {
     const row = await this.findRow(id)
-    if (!row) throw new HttpError(404, 'No such session.')
+    if (!row) throw new HttpError(404, 'No such session.', 'session_unknown')
     return row
   }
 
@@ -1011,36 +1391,80 @@ export class SessionManager {
   }
 
   /**
-   * Chats, live messages and chats still backfilling, reused for COUNTS_TTL_MS
-   * and shared by concurrent callers. A failed read is not kept, so the next
-   * call asks again. Dropped wherever synced data is wiped, so a logout never
-   * reports the previous account's numbers.
+   * Chats, live messages and chats still backfilling, for `state`.
+   *
+   * Within COUNTS_TTL_MS the last read is served. Past it the last read is
+   * still served, and a read starts in the background (stale-while-revalidate).
+   * With nothing read yet, or `fresh`, the caller waits for a read — at most
+   * COUNTS_DEADLINE_MS, then gets the last read or nothing. One read per
+   * session at a time, shared by every caller; a failed read is logged (at most
+   * once a minute) and keeps the last good one. Dropped wherever synced data
+   * is wiped, so a logout never reports the previous account's numbers — a
+   * read still running then writes into the dropped entry, not the new one —
+   * and when linking completes, so pre-link zeros are not served while sync
+   * fills the tables (#363).
    *
    * The message count is an index-only scan on `messages_live_by_session`
-   * (migration 0003); before it, every call read each of the session's rows.
+   * (migration 0003) while the visibility map is current (#208); before it,
+   * every call read each of the session's rows.
    */
-  private async sessionCounts(id: string, fresh: boolean): Promise<SessionCounts> {
-    const cached = this.counts.get(id)
-    if (!fresh && cached && Date.now() - cached.at < COUNTS_TTL_MS) return await cached.value
+  private async sessionCounts(id: string, fresh: boolean): Promise<ReadCounts | undefined> {
+    let entry = this.counts.get(id)
+    if (!entry) {
+      entry = {}
+      this.counts.set(id, entry)
+    }
+    const last = entry.last
+    if (!fresh && last && Date.now() - last.at < COUNTS_TTL_MS) return last
 
-    const value = this.sql<{ chats: string, messages: string, pending: string }[]>`
+    const read = this.readCounts(id, entry)
+    if (!fresh && last) return last
+
+    // `readCounts` never rejects, so a rejection here is the deadline.
+    const answer = await withTimeout(read, COUNTS_DEADLINE_MS).catch(() => 'slow' as const)
+    if (answer === 'slow') {
+      this.logCounts(id, entry, `counts took longer than ${COUNTS_DEADLINE_MS} ms; answering ${entry.last ? 'with older ones' : 'without them'}`)
+      return entry.last
+    }
+    return answer ?? entry.last
+  }
+
+  /** Start a count read for `entry`, or join the one running. */
+  private readCounts(id: string, entry: CountsEntry): Promise<ReadCounts | undefined> {
+    if (entry.pending) return entry.pending
+    const at = Date.now()
+    const pending: Promise<ReadCounts | undefined> = this.sql<{ chats: string, messages: string, pending: string }[]>`
       SELECT (SELECT count(*) FROM chats WHERE session_id = ${id}) AS chats,
              (SELECT count(*) FROM messages WHERE session_id = ${id} AND deleted_at IS NULL) AS messages,
              (SELECT count(*) FROM chats WHERE session_id = ${id} AND backfill_stopped IS NULL) AS pending`
-      .then(([row]) => ({
-        chats: Number(row?.chats ?? 0),
-        messages: Number(row?.messages ?? 0),
-        pending: Number(row?.pending ?? 0),
-      }))
-    const entry = { at: Date.now(), value }
-    this.counts.set(id, entry)
-    try {
-      return await value
-    }
-    catch (error) {
-      if (this.counts.get(id) === entry) this.counts.delete(id)
-      throw error
-    }
+      .then(([row]) => {
+        const read: ReadCounts = {
+          at,
+          value: {
+            chats: Number(row?.chats ?? 0),
+            messages: Number(row?.messages ?? 0),
+            pending: Number(row?.pending ?? 0),
+          },
+        }
+        entry.last = read
+        return read
+      })
+      .catch((error: unknown) => {
+        this.logCounts(id, entry, `could not read counts: ${describeError(error)}`)
+        return undefined
+      })
+      .finally(() => {
+        if (entry.pending === pending) entry.pending = undefined
+      })
+    entry.pending = pending
+    return pending
+  }
+
+  private logCounts(id: string, entry: CountsEntry, message: string): void {
+    const now = Date.now()
+    if (entry.loggedAt !== undefined && now - entry.loggedAt < COUNTS_LOG_INTERVAL_MS) return
+    entry.loggedAt = now
+    console.warn(`[sessions] ${id}: ${message}`)
   }
 
   private async saveUpdateState(rt: Runtime): Promise<void> {
@@ -1100,7 +1524,7 @@ export class SessionManager {
         const row = await this.findRow(rt.id)
         if (!row?.webhook_url) return
 
-        const state = describe(rt, row, this.config.telegram !== undefined, { chats: 0, messages: 0 }, 0, this.backfillFor(row).days)
+        const state = describe(rt, row, this.config.telegram !== undefined, undefined, this.backfillFor(row).days)
         const signature = [state.state, state.sessionLost, state.revoked, state.pairing ?? ''].join('|')
         if (signature === rt.lastPublished) return
         rt.lastPublished = signature
@@ -1143,17 +1567,21 @@ function clearRetry(rt: Runtime): void {
   rt.retryAt = undefined
 }
 
-function describe(rt: Runtime, row: SessionRow, telegramConfigured: boolean, stats: SessionState['stats'], pendingBackfill: number, backfillDays: number): SessionState {
+function describe(rt: Runtime, row: SessionRow, telegramConfigured: boolean, counts: ReadCounts | undefined, backfillDays: number): SessionState {
   const base = {
     sessionLost: false,
     revoked: rt.revoked || row.revoked_at !== null,
     heldElsewhere: rt.heldElsewhere,
     lastError: rt.lastError,
-    stats,
+    stats: counts && {
+      chats: counts.value.chats,
+      messages: counts.value.messages,
+      asOf: new Date(counts.at).toISOString(),
+    },
     sync: {
       ...(rt.sync?.status() ?? { backfilling: false }),
       dialogsSyncedAt: row.dialogs_synced_at?.toISOString(),
-      pendingBackfill,
+      pendingBackfill: counts?.value.pending,
       backfillDays,
     },
     me: row.me_id
@@ -1197,6 +1625,71 @@ function parseResolveQuery(query: string): { username: string } | { phone: strin
 }
 
 /**
+ * A known chat's stored row (when it has one) and the input peer to reach it:
+ * a chat row, or for a private chat the user's stored access hash. Neither =
+ * a chat this bridge has never seen, refused with `chat_unknown` (the app
+ * reads a 404 without a code as "bridge too old"). `wrap` bounds the database
+ * reads, for callers that hold a deadline.
+ */
+async function peerFor(
+  store: SyncStore,
+  chatId: string,
+  wrap: <T>(work: Promise<T>) => Promise<T> = work => work,
+): Promise<{ chat: Awaited<ReturnType<SyncStore['chat']>>, peer: Api.TypeInputPeer }> {
+  const chat = await wrap(store.chat(chatId))
+  const accessHash = chat?.access_hash ?? (BigInt(chatId) > 0n ? await wrap(store.userAccessHash(chatId)) : null)
+  const peer = chat || accessHash ? inputPeerFor(chatId, accessHash) : undefined
+  if (!peer) {
+    throw new HttpError(404, 'This chat is not known to the bridge. List chats, or resolve the user first.', 'chat_unknown')
+  }
+  return { chat, peer }
+}
+
+/**
+ * `work`, or the error `stopped()` makes as soon as `signal` aborts — including
+ * when it already has. The work itself runs on; this only stops waiting for it,
+ * and hands it to `abandon` when it is still pending at that point.
+ */
+function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+  stopped: () => Error,
+  abandon: (work: Promise<unknown>) => void,
+): Promise<T> {
+  let settled = false
+  const watched = work.finally(() => { settled = true })
+  // The work has started and will settle on its own; its rejection must not go
+  // unhandled once nobody awaits it (that would take the whole bridge down).
+  watched.catch(() => {})
+  const giveUp = () => {
+    if (!settled) abandon(watched)
+    return stopped()
+  }
+  if (signal.aborted) return Promise.reject(giveUp())
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(giveUp())
+    signal.addEventListener('abort', onAbort, { once: true })
+    work.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
+/** Media downloads one linked account runs at once. */
+const MEDIA_DOWNLOADS_PER_SESSION = 1
+/** One download's deadline. The app allows this plus a margin (`BRIDGE_MEDIA_DEADLINE_MS` in apps/web/server/utils/telegram.ts): change both. */
+const MEDIA_DOWNLOAD_DEADLINE_MS = 120_000
+/** When an abandoned Telegram request still pending is logged. */
+const MEDIA_ABANDONED_WARN_MS = 120_000
+/** When the client of an abandoned request Telegram never answered is torn down to end it. */
+const MEDIA_ABANDONED_CEILING_MS = 10 * 60_000
+/** How long after that teardown a request still pending is reported (it keeps its place). */
+const MEDIA_ABANDONED_TEARDOWN_GRACE_MS = 60_000
+/** How long the teardown waits on `reconnect` before disconnecting the client directly. */
+const MEDIA_TEARDOWN_RECONNECT_MS = 30_000
+
+/**
  * A Telegram RPC failure as an HTTP answer the caller can act on: 429 for a flood
  * wait, 404 for "no such user", 422 for any other refusal, carrying Telegram's
  * code. Anything that is not an RPC error is rethrown and becomes a 500.
@@ -1206,7 +1699,7 @@ function toHttpError(error: unknown): HttpError {
   if (/^FLOOD_(PREMIUM_)?WAIT/.test(code)) {
     return new HttpError(429, `Telegram asked to slow down (${code}). Try again later.`)
   }
-  if (NOT_FOUND.has(code)) return new HttpError(404, `Telegram found nothing for that (${code}).`)
+  if (NOT_FOUND.has(code)) return new HttpError(404, `Telegram found nothing for that (${code}).`, 'not_found')
   if (/^[A-Z][A-Z0-9_]+$/.test(code)) return new HttpError(422, `Telegram refused the request: ${code}.`)
   throw error
 }
@@ -1237,5 +1730,17 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   }
   finally {
     clearTimeout(timer)
+  }
+}
+
+/** Why a chat's history cannot be extended, for the caller to show. */
+function extendRefusal(stopped: BackfillStop | null): string {
+  switch (stopped) {
+    case null: return 'Older history for this chat is still being fetched.'
+    case 'start': return 'All of this chat\'s history is already synced.'
+    case 'days': return 'This chat\'s history already reaches back as far as this account syncs.'
+    case 'skipped': return 'Older history is not fetched for broadcast channels.'
+    case 'inaccessible': return 'Telegram does not allow this account to read this chat\'s older history.'
+    case 'count': return 'Older history for this chat is already being fetched.'
   }
 }

@@ -22,10 +22,14 @@ leaving a connection that never syncs.
   (below), the create form offers **Sign in with Microsoft**: the mailbox is
   connected over IMAP with XOAUTH2, and the refresh token is stored in place of
   a password. Without that registration these mailboxes cannot be connected.
-- **There is no unencrypted option.** Choose **TLS** (usually port 993) or
-  **STARTTLS** (usually 143). STARTTLS is enforced: a server that does not
-  upgrade the connection is refused, rather than sent the password in clear.
-  Certificates are verified against the host name.
+- **Choose TLS or STARTTLS whenever the server offers either.** **TLS**
+  (usually port 993) or **STARTTLS** (usually 143). STARTTLS is enforced: a
+  server that does not upgrade the connection is refused, rather than sent the
+  password in clear. Certificates are verified against the host name.
+- **None** connects unencrypted (usually port 143) and never attempts
+  STARTTLS: the password and everything read cross the network in clear. Meant
+  for a mail server on a network you trust, such as one beside a self-hosted
+  install.
 
 **Change credentials** on the connection's page replaces them, proved the same
 way. Every connector token keeps working. If the new login is a *different*
@@ -106,7 +110,14 @@ in clear in the app database and its backups.
 The dashboard shows the sync's state: when it last succeeded, how far each folder
 has got, and why it is failing if it is. **A refused password stops the sync**
 until the credentials are changed or **Sync now** is pressed, since retrying a
-refused login every two minutes is how providers lock accounts. Listings say when
+refused login every two minutes is how providers lock accounts. Providers also
+refuse a good password now and then, so a password that has logged in before is
+retried a few times first — after 15 minutes, 1 hour, 6 hours and 24 hours —
+and the dashboard says when the next try is; only after that does the sync stop.
+A password that never logged in stops at the first refusal. A refusal the server
+marks as temporary (`NO [UNAVAILABLE]` or `NO [INUSE]`, RFC 5530 — its login
+backend is down, not the password wrong) is not counted as a refused password:
+the sync keeps retrying every two minutes. Listings say when
 the sync is behind, so Claude does not present a stale inbox as current.
 
 The mail server's replies are size-capped (1 MiB per line, literals just above

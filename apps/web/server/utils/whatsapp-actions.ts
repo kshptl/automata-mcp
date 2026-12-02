@@ -2,20 +2,21 @@ import type { StoredWhatsAppMessage } from './evolution-db'
 
 /**
  * Shared by the WhatsApp write tools other than send-text-message: the same
- * LID guard and scope check, the same error relay, the same socket evidence.
+ * LID guard and scope check, the same error relay, the same receipt read-back.
  */
-export async function sendWhatsApp<T = Record<string, unknown>>(route: string, number: string, body: Record<string, unknown>): Promise<T> {
+export async function sendWhatsApp(route: string, number: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   const { instance, scope } = useMcpAuth()
   await assertNotBareLid(instance, number)
   await assertNumberAllowed(instance, scope, number)
-  let result: T
+  let result: Record<string, unknown>
   try {
-    result = await useEvolutionClient()<T>(`${route}/${encodeURIComponent(instance.name)}`, { method: 'POST', body })
+    result = await useEvolutionClient()<Record<string, unknown>>(`${route}/${encodeURIComponent(instance.name)}`, { method: 'POST', body, timeout: 90_000 })
   }
   catch (error) {
     relayEvolutionSendError(error, number, instance.id)
   }
-  noteSocketAlive(instance)
+  // A 200 means queued, not delivered; the ack read back later decides (#239).
+  watchSendAck(instance, result)
   return result
 }
 

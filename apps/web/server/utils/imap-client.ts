@@ -18,9 +18,12 @@ import { htmlToText } from './html-text'
  *   against it. A mail host is a user-chosen outbound target exactly as a DSN
  *   is, so `imap.example.com` resolving to this deployment's Postgres is the
  *   same attack.
- * - **No plaintext.** `starttls` sets `doSTARTTLS: true`, which makes the
- *   upgrade mandatory — imapflow's default would carry on in cleartext when the
- *   server (or someone on the path) omits STARTTLS from its capabilities.
+ * - **Plaintext only when the owner chose `none`.** `starttls` sets
+ *   `doSTARTTLS: true`, which makes the upgrade mandatory — imapflow's default
+ *   would carry on in cleartext when the server (or someone on the path) omits
+ *   STARTTLS from its capabilities. `none` sets `doSTARTTLS: false` (never
+ *   attempted), so plaintext is exactly the setting's meaning, never a silent
+ *   fallback from one of the other two.
  * - **Every mailbox is opened read-only (EXAMINE), and parts are fetched with
  *   BODY.PEEK.** Reading a message through this connector must not mark it read
  *   in the user's mail client.
@@ -36,7 +39,7 @@ import { htmlToText } from './html-text'
  *   the database.
  */
 
-export type ImapSecurity = 'tls' | 'starttls'
+export type ImapSecurity = 'tls' | 'starttls' | 'none'
 
 export interface ImapTarget {
   host: string
@@ -109,7 +112,7 @@ const SEARCH_MAX_FOLDERS = 20
 export function imapTargetOf(instance: AppInstance): ImapTarget | undefined {
   const { imap_host: host, imap_port: port, imap_security: security, imap_user: user, imap_password: password } = instance
   if (!host || !port || !user) return undefined
-  if (security !== 'tls' && security !== 'starttls') return undefined
+  if (security !== 'tls' && security !== 'starttls' && security !== 'none') return undefined
   if (instance.imap_auth === 'microsoft') {
     if (!instance.imap_oauth_refresh_token) return undefined
     return { host, port, security, user, accessToken: () => microsoftAccessToken(instance) }
@@ -155,8 +158,9 @@ export async function openImap(
     host: address,
     port: target.port,
     secure: target.security === 'tls',
-    // Mandatory upgrade, never "if offered" — see the header.
-    ...(target.security === 'starttls' && { doSTARTTLS: true }),
+    // Mandatory upgrade, never "if offered"; `none` never attempts one — see
+    // the header.
+    doSTARTTLS: target.security === 'starttls',
     // Dialled by address, so the hostname has to be carried for SNI and for
     // certificate verification. An IP literal has nothing to send.
     ...(!isIP(target.host) && { servername: target.host }),
@@ -246,7 +250,11 @@ export async function probeImapConnection(target: ImapTarget): Promise<{ folders
     if ((cause as { statusCode?: number })?.statusCode) throw cause
     const described = describeImapError(cause)
     console.error(`[imap] probe of ${target.host}:${target.port} failed (${described.code})`, cause)
-    throw createError({ statusCode: 422, message: described.message, data: { code: described.code } })
+    // Nothing is stored yet, so there is no sync to retry: say try again.
+    const message = described.code === 'unavailable'
+      ? 'The mail server reported a temporary login failure. It did not reject the password; try again in a few minutes.'
+      : described.message
+    throw createError({ statusCode: 422, message, data: { code: described.code } })
   }
   finally {
     if (client) await closeImap(client)
@@ -272,7 +280,7 @@ export function describeImapError(cause: unknown): DescribedImapError {
     return { code: 'internal', auth: false, message: imapErrorMessage('internal') }
   }
   const code = error.authenticationFailed
-    ? 'auth'
+    ? (loginTemporarilyRefused(error) ? 'unavailable' : 'auth')
     : error.tlsFailed || /CERT|SSL|TLS/i.test(error.code ?? '')
       ? 'tls'
       : /TIMEOUT/i.test(error.code ?? '')
@@ -288,6 +296,23 @@ export function describeImapError(cause: unknown): DescribedImapError {
 }
 
 /**
+ * A refused login the server itself calls temporary: RFC 5530's `UNAVAILABLE`
+ * (auth backend down — mailbox.org answers it now and then, #313) or `INUSE`.
+ * imapflow sets `authenticationFailed` on any tagged NO to LOGIN/AUTHENTICATE,
+ * so without this a server saying "try again later" stopped the sync as if
+ * the password were wrong. Read from `serverResponseCode` or, since the
+ * AUTHENTICATE path can leave that unset, from the response code position of
+ * the tagged line only (`<tag> NO [CODE]`) — never from free text, where a
+ * server could quote anything.
+ */
+function loginTemporarilyRefused(error: ImapFlowError): boolean {
+  const code = error.serverResponseCode ?? (typeof error.response === 'string'
+    ? /^\S+\s+NO\s+\[([A-Z-]+)[\]\s]/i.exec(error.response)?.[1]
+    : undefined)
+  return /^(UNAVAILABLE|INUSE)$/i.test(code ?? '')
+}
+
+/**
  * The words for a stored error code. Kept apart from `describeImapError` so
  * the dashboard can explain a code the sync stored minutes ago.
  */
@@ -297,6 +322,9 @@ export function imapErrorMessage(code: string): string {
       return 'The mail server refused the username or password. Gmail, iCloud, Fastmail, Yahoo and Zoho '
         + 'need an app password here rather than the account password; Microsoft 365 and Outlook.com no '
         + 'longer accept passwords over IMAP at all.'
+    case 'unavailable':
+      return 'The mail server reported a temporary login failure. It did not reject the password; '
+        + 'the sync retries by itself every two minutes.'
     case 'tls':
       return 'Could not establish TLS with the mail server. Check the port and security setting '
         + '(993 with TLS, or 143 with STARTTLS), and that the server\'s certificate is valid for this host name.'

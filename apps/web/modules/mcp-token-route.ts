@@ -3,10 +3,20 @@ import { existsSync } from 'node:fs'
 import { addServerHandler, defineNuxtModule, resolvePath } from '@nuxt/kit'
 
 /**
- * Registers `/mcp/:token` alongside the module's own `/mcp`.
+ * Registers `/mcp/:segment` alongside the module's own `/mcp`. The segment is
+ * either a connection id (`/mcp/<connection id>`, token in `Authorization`) or
+ * the token itself (`/mcp/wamcp_…`); `extractCredential` in
+ * server/utils/mcp-auth.ts tells them apart by the token prefix.
  *
- * Claude and several other MCP clients cannot attach an `Authorization` header
- * to a custom connector, so the token has to be able to ride in the URL.
+ * The connection-id form exists because Claude refuses to add a second
+ * connector with a URL it already has, so one shared `/mcp` allowed one
+ * Automata connection per Claude account. The id gives each its own URL.
+ *
+ * The token form: many MCP clients cannot attach an `Authorization` header to a connector they
+ * add by URL — ChatGPT, and Claude.ai unless the organization has its Request
+ * headers beta — so the token has to be able to ride in the URL. This is the
+ * legacy fallback: bearer is preferred wherever the client can send it, since a
+ * URL ends up in client config, history and logs.
  *
  * Why a second route rather than rewriting the URL in middleware: h3 1.15.x
  * captures the request path once at app entry and re-assigns `event._path`
@@ -16,7 +26,7 @@ import { addServerHandler, defineNuxtModule, resolvePath } from '@nuxt/kit'
  * Why this is safe to claim: @nuxtjs/mcp-toolkit registers `/mcp/:handler` only
  * when *named* handlers exist (`server/mcp/handlers/<name>/`). We have none —
  * `server/mcp/index.ts` is the default-handler override and is explicitly
- * excluded from that count — so the path is free. Naming our param `token`
+ * excluded from that count — so the path is free. Naming our param `segment`
  * rather than `handler` means the toolkit's `getRouterParam(event, 'handler')`
  * misses and it falls through to our default handler: same tools, same auth
  * middleware, one code path, no internal re-dispatch.
@@ -27,8 +37,9 @@ import { addServerHandler, defineNuxtModule, resolvePath } from '@nuxt/kit'
  * FRAGILE: this deep-resolves a path inside @nuxtjs/mcp-toolkit that is not in
  * its `exports` map. Pinned to 0.19.0. If a release moves the file, this throws
  * at build with the message below. Fallback would be a
- * `server/routes/mcp/[token].ts` that re-dispatches to `/mcp` via `$fetch.raw`
- * with the token promoted to an Authorization header.
+ * `server/routes/mcp/[segment].ts` that re-dispatches to `/mcp` via `$fetch.raw`
+ * with the token promoted to an Authorization header (and the connection-id
+ * check done before re-dispatching).
  */
 export default defineNuxtModule({
   meta: {
@@ -49,6 +60,6 @@ export default defineNuxtModule({
       )
     }
 
-    addServerHandler({ route: '/mcp/:token', handler })
+    addServerHandler({ route: '/mcp/:segment', handler })
   },
 })

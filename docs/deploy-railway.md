@@ -9,7 +9,7 @@ connections alone is **Postgres** and **web**.
 |---|---|---|---|
 | **Postgres** | Railway template | — | managed |
 | **Redis** *(WhatsApp only)* | Railway template | — | managed |
-| **evolution** *(WhatsApp only)* | image `evoapicloud/evolution-api:v2.3.7` | 8080 | `/evolution/instances` |
+| **evolution** *(WhatsApp only)* | image `ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.4.1` (pin the digest: see below) | 8080 | `/evolution/instances` |
 | **telegram-bridge** *(Telegram only)* | image `ghcr.io/ju-li/automata-mcp-telegram-bridge:1`, or this repo, root directory `/`, Dockerfile path `/apps/telegram-bridge/Dockerfile` | 8095 | — |
 | **web** | image `ghcr.io/ju-li/automata-mcp-web:1`, or this repo, root directory `/`, Dockerfile path `apps/web/Dockerfile` | Railway's `PORT` (8080 unless you set it) | — |
 
@@ -67,6 +67,9 @@ propagates instead of drifting out of sync.
 SERVER_PORT=8080
 SERVER_URL=https://<evolution-domain>
 AUTHENTICATION_API_KEY=<openssl rand -hex 16>
+AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES=true
+DEL_INSTANCE=false
+QRCODE_LIMIT=30
 DATABASE_PROVIDER=postgresql
 DATABASE_CONNECTION_URI=${{Postgres.DATABASE_URL}}?schema=public
 DATABASE_CONNECTION_CLIENT_NAME=evolution_exchange
@@ -76,13 +79,28 @@ DATABASE_SAVE_MESSAGE_UPDATE=true
 DATABASE_SAVE_DATA_CONTACTS=true
 DATABASE_SAVE_DATA_CHATS=true
 DATABASE_SAVE_DATA_HISTORIC=true
+DATABASE_SAVE_IS_ON_WHATSAPP=true
+DATABASE_SAVE_IS_ON_WHATSAPP_DAYS=7
 CACHE_REDIS_ENABLED=true
 CACHE_REDIS_URI=${{Redis.REDIS_URL}}/6
 CACHE_REDIS_PREFIX_KEY=evolution
+CACHE_REDIS_SAVE_INSTANCES=false
 CACHE_LOCAL_ENABLED=false
 WEBHOOK_GLOBAL_ENABLED=false
 TELEMETRY_ENABLED=false
 ```
+
+**The image is our Evolution fork**, `evolution-api-reforged`
+([repo](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged)),
+not stock `evoapicloud/evolution-api`. Pin it by digest. The one this release is
+tested with is
+`ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.4.1@sha256:bfd7950fb6c3c4ef19815f5eca100994cb8b62d297bbc4363c3bbd4aa2eafe4d`,
+the same reference as `docker-compose.yml`. The fork **refuses to start** when
+`AUTHENTICATION_API_KEY` is empty or one of the example values published in
+Evolution's docs (`429683C4C977415CAAFCCE10F7D57E11`, `BQYHJGJHJ`), and warns
+under 32 characters. `openssl rand -hex 16` gives 32. Moving an existing
+deployment from stock 2.3.7 has a step to do first: see
+[whatsapp.md](whatsapp.md) "Moving from stock Evolution 2.3.7".
 
 `WEBHOOK_GLOBAL_ENABLED=false` is deliberate. The app registers a webhook **per
 connection** instead, and Evolution fires the global and per-instance deliveries
@@ -100,6 +118,15 @@ that one covers the history WhatsApp hands over *once*, when a number is paired.
 Evolution checks it in the `messaging-history.set` handler and silently drops the
 whole payload if it is false — with no way to ask for the history again short of
 disconnecting and re-scanning the QR. See [Importing existing history](whatsapp.md#importing-existing-history).
+
+`DATABASE_SAVE_IS_ON_WHATSAPP` keeps Evolution's on-WhatsApp lookup cache
+(`"IsOnWhatsapp"`), which spares a WhatsApp query per send and links a LID to a
+phone number once seen. It is on even when unset, because the image ships its
+`.env.example` as `.env`; it is listed so the setting is visible. Rows not
+refreshed for `DATABASE_SAVE_IS_ON_WHATSAPP_DAYS` are never read, and since fork
+3.4.0 an hourly purge deletes them. The cache is
+server-wide (no column names the connection), so deleting a connection or an
+account leaves its rows; see [billing.md](billing.md#data-deletion-requests).
 
 **telegram-bridge** *(Telegram only)*
 
@@ -232,8 +259,8 @@ To undo one, run `ALTER SYSTEM RESET <name>;` and restart.
 - **`effective_cache_size` 6 GB** is a hint to the planner and allocates
   nothing.
 - **`max_connections` 150, not 100.** Count the connection budget before you
-  lower it or add a pool. Each process's pool ceiling: web 18 (app 10, Evolution
-  reads 3 + 2, Telegram reads 3), Telegram bridge 11 (10 + 1 for its lock
+  lower it or add a pool. Each process's pool ceiling: web 19 (app 10, Evolution
+  reads 3 + 2 + 1 for background counts, Telegram reads 3), Telegram bridge 11 (10 + 1 for its lock
   connection), cloud 5. Evolution sets no `connection_limit`, so Prisma uses its
   default of `2 × vCPU + 1`. Add each Postgres connection pointed at this
   database (up to 3 each), double the ceiling of whichever service is mid-deploy,

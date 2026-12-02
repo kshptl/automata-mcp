@@ -13,6 +13,256 @@ Attachments up to 24 MiB can be downloaded in chunks using `file.nextOffset`.
 Download availability depends on WhatsApp, and encrypted poll votes remain
 encrypted.
 
+## Which Evolution
+
+The deployment's own Evolution server runs **`evolution-api-reforged` 3.4.1**,
+our fork of Evolution API
+([repo](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged),
+formerly `ju-li/evolution-api-v2`). Every file that names it pins its digest:
+`docker-compose.yml`, `docker-compose.dev.yml`, `docker/aio/Dockerfile` and
+[deploy-railway.md](deploy-railway.md). A bring-your-own Evolution server can
+still be stock `evoapicloud/evolution-api` 2.3.7, so the app works with both.
+Where this page says "2.3.7", the fork behaves the same unless listed here.
+
+What the fork changes, and why we run it:
+
+- **Baileys 7.0.0-rc14 instead of rc.9.** On rc.9, one offline message Baileys
+  can't decode (a reply from a `…@bot` account, for example) stops the
+  account's offline queue for the life of the connection. The account then
+  reads `open` but receives nothing until Evolution restarts. rc14 logs that one
+  message and carries on.
+- **Status updates are acknowledged.** Stock never acknowledges them, so WhatsApp
+  drops the connection about every 50 minutes and sends them again.
+- **A retried close is written to the `"Instance"` row** (`connecting` plus the
+  close's time and code), where stock leaves the row `open`. Retries back off
+  from 1 s to every 5 min and never give up, so an outage of any length recovers
+  by itself. The app tells a dropped session from a QR waiting to be scanned by
+  the recorded code (see the grant for `"disconnectionReasonCode"` below).
+- **One socket per account.** A new connection ends the one it replaces, and
+  `POST /instance/restart` takes a single path, so Evolution itself no longer
+  produces the two-socket loop described under "Stuck reconnecting". The app
+  still never sends that route.
+- **One row per message.** `"Message"` has a unique index,
+  `Message_instanceId_key_unique`. The app still collapses duplicates when
+  reading, for stock servers and for older rows. On a large table the index has
+  to be built before the switch: see below.
+- **It refuses to start** when `AUTHENTICATION_API_KEY` is empty or one of the
+  example keys published in Evolution's docs, and warns when the key is under
+  32 characters.
+
+- **Retries stop where they can't succeed** (3.1.0,
+  [#56](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/56)).
+  A QR code nobody scans stops after `QRCODE_LIMIT` codes (30 in our compose
+  files): the row goes to `close` and the half-made session is cleaned up, so
+  Evolution no longer shows QR codes for it at every boot. Opening the pairing
+  screen starts a new count. After `RECONNECT_CONFLICT_LIMIT` 440 closes in a
+  row (default 10, `0` = no limit), Evolution stops fighting the other client
+  but keeps the session; see "Stuck reconnecting". A connection that opens no
+  longer carries the last close's code on its row.
+- **Incoming events survive an Evolution restart** (3.1.0). Messages, receipts,
+  chats, contacts and group updates are written to a per-account Redis stream
+  before they're processed and removed once done, so a restart replays what was
+  still queued instead of losing it. This needs `CACHE_REDIS_ENABLED=true` (set
+  in our compose files and the all-in-one image) and a Redis that persists
+  (AOF or RDB; ours run with `--appendonly yes`). `GET
+  /instance/connectionState` also reports the queue's lag. Settings:
+  `EVENT_QUEUE_PERSIST`, `EVENT_QUEUE_ITEM_TIMEOUT_MS`,
+  `EVENT_QUEUE_MAX_ENTRY_BYTES`, `EVENT_QUEUE_MAX_LENGTH`; the defaults fit.
+- **Full history means the phone's whole history, not one year** (3.2.0,
+  [#64](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/64)).
+  - **Why it was one year:** Baileys never tells WhatsApp how much history it
+    wants, and the phone then sends one year.
+  - **What changed:** a connection created with **Import full history** now asks
+    for up to ten years (`fullSyncDaysLimit`). In testing, that brought in
+    everything the phone held. A stock 2.3.7 server still stops at one year.
+  - **It also pairs as a Windows Desktop device,** so it shows as Windows under
+    the phone's Linked Devices instead of "Evolution API".
+  - **Existing connections get the longer history only after a re-import:**
+    **Import full history** on the dashboard, then a QR scan.
+  - **Each history batch is logged at INFO:** `history batch: …` when it arrives
+    and `history batch stored: …` once it is written.
+- **Sent messages keep their receipts** (3.3.0,
+  [#67](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/67)).
+  - **What went wrong:** WhatsApp's acknowledgement of a message sent through
+    the API could arrive before Evolution had stored the message. It was then
+    thrown away, and the message read `PENDING` until a later receipt arrived,
+    which can be minutes or a day. The stored status of a sent message was also
+    never updated.
+  - **What changed:** an early acknowledgement is kept and applied once the
+    message is stored, and a sent message's status now follows its receipts
+    (`SERVER_ACK`, `DELIVERY_ACK`, `READ`), never backwards.
+  - **Why it matters here:** the app reads that status two minutes after each
+    send to tell a working connection from a stuck one. Before 3.3.0 a healthy
+    account could be reported as [stuck](#stuck-with-the-socket-dead).
+- **Evolution reports each connection's health** (3.3.0,
+  [#68](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/68)).
+  `GET /instance/connectionState` answers a `health` object: when the socket
+  last heard from WhatsApp, reconnects and conflicts in the last ten minutes,
+  the last message received, sends not yet acknowledged, and a verdict (`ok`,
+  `reconnecting`, `looping`, `stalled` or `closed`) with its reasons. It is
+  kept in memory and starts empty when Evolution starts. The app reads it and,
+  by default, only compares it with its own signals; see
+  [Evolution's own health report](#evolutions-own-health-report).
+- **A socket that stops working can be rebuilt on its own** (3.3.0,
+  [#69](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/69)).
+  - **When:** a connection reads `open` but its websocket is closed, or nothing
+    has arrived from WhatsApp for a minute.
+  - **What it does:** opens a new socket for that one connection on its stored
+    session. No QR scan, and no other connection is touched. It backs off
+    between tries and stops after five that did not help.
+  - **It only logs by default** (`WATCHDOG_MODE=report`): each rebuild it would
+    do is one `Watchdog (report mode)` line, and nothing changes. To let it act,
+    add `WATCHDOG_MODE: on` to the `evolution` service's environment. Read a
+    week of those log lines first.
+- **Large history batches survive a restart** (3.3.0,
+  [#74](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/74)).
+  A history batch over `EVENT_QUEUE_MAX_ENTRY_BYTES` (8 MiB) used to be
+  processed without being written to Redis, so a restart during an import lost
+  it, and WhatsApp does not send history twice. Such a batch is now split into
+  parts under the limit, each stored and processed on its own; its
+  `history batch:` log line shows `part=from-to/total`.
+- **A linked session no longer mutes the phone's notifications** (3.3.1,
+  [#82](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/82)).
+  Baileys sent a presence with no `type` (= `available`) on every credentials
+  update, so the session read as online even with `alwaysOnline: false`, and
+  WhatsApp held back push notifications on the phone until the number was
+  unlinked. Those updates no longer send a presence.
+- **Media is downloaded from the right message** (3.3.2,
+  [#86](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/86)).
+  `getBase64FromMediaMessage` reloads the stored message by its full key
+  (chat, id, direction) instead of the id alone, which could return another
+  chat's file when a message id repeated. The same release acks contacts'
+  top-level `<status>` stanzas again (upstream 2.3.8), which stopped sessions
+  that read `open` from going quiet or dropping about every 50 minutes.
+- **Album items download** (3.3.3,
+  [#91](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/91)).
+  Photos and videos sent several at a time sit inside an
+  `associatedChildMessage` wrapper, which the media route now unwraps, in any
+  nesting order. Edited messages are still not unwrapped.
+- **Contacts get their WhatsApp push names** (3.3.4,
+  [#95](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/95)).
+  A `"Contact"` row used to keep the first name written to it, often bare
+  digits, so group members who aren't saved contacts showed no name. Live
+  messages now store the sender's push name, and a history import renames rows
+  that only held a placeholder. An address-book name still wins over a push
+  name. Accounts paired earlier get history push names only after re-pairing;
+  live messages fill names in from now on.
+- **Two unused indexes dropped** (3.4.1). Its migration runs
+  `DROP INDEX IF EXISTS` on `isonwhatsapp_jidoptions_trgm` (see below; the fork
+  never used it) and `message_lid_chat_idx` (superseded by
+  `message_lid_alt_idx`, which this app uses and which stays). A plain drop
+  briefly locks `"Message"`; on a busy server run
+  `DROP INDEX CONCURRENTLY IF EXISTS` for both first.
+- **The on-WhatsApp cache expires** (3.4.0,
+  [#99](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/99)).
+  With `DATABASE_SAVE_IS_ON_WHATSAPP` on, an hourly purge (and one at startup)
+  deletes `"IsOnWhatsapp"` rows not refreshed for
+  `DATABASE_SAVE_IS_ON_WHATSAPP_DAYS`, which lookups already ignored; a number
+  seen again is refreshed at most once a day, so numbers in use stay cached.
+  Its migration adds `IsOnWhatsapp_updatedAt_idx` (a plain `CREATE INDEX`:
+  writes to that table wait for it at the first boot).
+
+### Moving from stock Evolution 2.3.7
+
+At its first start, the fork runs a migration that deduplicates `"Message"` and
+adds the unique index. It does this in one transaction that blocks writes to the
+table, and Evolution serves nothing until it finishes. A large table can take
+many minutes. If a valid index with exactly that definition already exists, the
+migration skips itself. So with more than a few hundred thousand messages, build
+the index first, while stock 2.3.7 keeps serving. Run the steps at a quiet hour,
+as the table owner, from a `psql` session with no `statement_timeout`:
+
+1. **Check free space** for the sort and the new index. Expect it to be about
+   the size of `Message_instanceId_keyId_idx` if you have that index; otherwise
+   about a tenth of the table.
+2. **Deduplicate one account at a time**, each in its own transaction. This
+   takes row locks only, so live writes keep flowing. The order of the window is
+   the migration's own: it decides which copy survives.
+
+   ```sql
+   SET statement_timeout = 0;
+   DO $$
+   DECLARE
+     inst text;
+     removed bigint;
+   BEGIN
+     FOR inst IN SELECT id FROM "Instance" ORDER BY id LOOP
+       CREATE TEMP TABLE _dedupe ON COMMIT DROP AS
+       SELECT id, keep_id
+       FROM (
+         SELECT id,
+                first_value(id) OVER w AS keep_id,
+                row_number()    OVER w AS rn
+         FROM "Message"
+         WHERE "instanceId" = inst AND key->>'id' IS NOT NULL
+         WINDOW w AS (
+           PARTITION BY (key->>'remoteJid'), (key->>'id'), ((key->>'fromMe')::boolean)
+           ORDER BY
+             (status IN ('EDITED', 'DELETED')) DESC NULLS LAST,
+             CASE status
+               WHEN 'PLAYED' THEN 5 WHEN 'READ' THEN 4 WHEN 'DELIVERY_ACK' THEN 3
+               WHEN 'SERVER_ACK' THEN 2 WHEN 'PENDING' THEN 1 ELSE 0
+             END DESC,
+             ("pushName" IS NOT NULL AND "pushName" !~ '@' AND "pushName" !~ '^[0-9+ ]+$') DESC,
+             id ASC
+         )
+       ) ranked
+       WHERE rn > 1;
+
+       UPDATE "MessageUpdate" mu SET "messageId" = d.keep_id
+       FROM _dedupe d WHERE mu."messageId" = d.id;
+
+       -- Media.messageId is unique: move one duplicate's media only when the survivor has none.
+       UPDATE "Media" m SET "messageId" = moved.keep_id
+       FROM (
+         SELECT DISTINCT ON (d.keep_id) md.id AS media_id, d.keep_id
+         FROM "Media" md
+         JOIN _dedupe d ON md."messageId" = d.id
+         WHERE NOT EXISTS (SELECT 1 FROM "Media" k WHERE k."messageId" = d.keep_id)
+         ORDER BY d.keep_id, md."createdAt" ASC NULLS LAST, md.id ASC
+       ) moved
+       WHERE m.id = moved.media_id;
+
+       DELETE FROM "Message" m USING _dedupe d WHERE m.id = d.id;
+       GET DIAGNOSTICS removed = ROW_COUNT;
+       RAISE NOTICE '% removed %', inst, removed;
+       COMMIT;
+     END LOOP;
+   END $$;
+   ```
+
+   `COMMIT` inside `DO` needs `psql` in autocommit mode, not inside `BEGIN`.
+3. **Reclaim the space and refresh the planner's statistics:** `VACUUM (ANALYZE) "Message";`
+4. **Build the index** while nobody is pairing, so no history import races live
+   traffic:
+
+   ```sql
+   CREATE UNIQUE INDEX CONCURRENTLY "Message_instanceId_key_unique"
+     ON "Message" ("instanceId", ("key"->>'remoteJid'), ("key"->>'id'), (("key"->>'fromMe')::boolean));
+   ```
+
+   If it fails because a duplicate landed during the build, run
+   `DROP INDEX CONCURRENTLY "Message_instanceId_key_unique";`, repeat step 2
+   (only the new duplicates remain, so it is quick), then build again.
+5. **Confirm** that
+   `SELECT indisvalid, indisunique FROM pg_index WHERE indexrelid = '"Message_instanceId_key_unique"'::regclass;`
+   returns `true, true`. The definition must be exactly the one above: with any
+   other definition under that name, the migration stops Evolution from starting
+   rather than rebuilding.
+6. **Switch the image soon after.** Until you do, stock 2.3.7 runs with the
+   index, so a duplicate it tries to store fails instead of being stored twice.
+
+Then check that the [indexes below](#indexes-on-evolutions-tables) are still
+there (`pg_indexes`). The migration doesn't touch them.
+
+**Rolling back to stock 2.3.7** was rehearsed against the migrated schema with
+the index in place
+([fork #33](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/33)
+§5): stock ignores what the fork added, and runs with the unique index as in
+step 6. Nothing the fork's migrations changed is undone by a rollback, and stock
+does not record retried closes or acknowledge status updates, so the problems
+the fork fixes come back.
+
 ## Reading and searching messages
 
 `NUXT_EVOLUTION_DATABASE_URL` is **required** for accounts on this deployment's
@@ -78,11 +328,13 @@ GRANT CONNECT ON DATABASE evolution TO wamcp_search;
 GRANT USAGE ON SCHEMA public TO wamcp_search;
 GRANT SELECT ON "Message" TO wamcp_search;
 -- Connection status: the account's own row and per-account counts.
-GRANT SELECT ("id", "connectionStatus", "ownerJid", "profileName", "profilePicUrl", "number", "disconnectionAt", "updatedAt")
+GRANT SELECT ("id", "connectionStatus", "ownerJid", "profileName", "profilePicUrl", "number", "disconnectionAt", "disconnectionReasonCode", "updatedAt")
   ON "Instance" TO wamcp_search;
 GRANT SELECT ("instanceId") ON "Chat", "Contact" TO wamcp_search;
 -- Group names, read from Evolution's own chat rows.
 GRANT SELECT ("remoteJid", "name") ON "Chat" TO wamcp_search;
+-- Send acknowledgements, for stuck-session detection.
+GRANT SELECT ("messageId", "instanceId", "status") ON "MessageUpdate" TO wamcp_search;
 ```
 
 The `"Instance"` grant is column by column on purpose: the same row holds
@@ -95,7 +347,13 @@ With this URL set, the dashboard, the connection list, the alert sweep and
 `get-connection-status` read the account's `"Instance"` row by primary key, and
 count only that account's rows, caching the counts for five minutes (the history
 import screen after pairing asks for them fresh; the alert sweep reads no counts
-at all). A role created before these grants existed still works: status falls
+at all). An account with 100,000 messages or more is never counted while a page
+waits: its last counts are shown with their age, and it is recounted in the
+background at most once an hour, one account at a time, on a connection of its
+own with a 60-second limit — on a cold disk, counting a few million rows can take
+longer than the 10 seconds other reads get. With `NUXT_REDIS_URL` set, counts are
+shared between replicas and survive a redeploy. Counts are kept for a week after
+the last count, so an account nobody opens for a few days still shows them. A role created before these grants existed still works: status falls
 back to `fetchInstances`, cached per connection for five minutes, and the web
 log says a grant is missing. A count that is only *slow* — it hit the statement
 timeout, or the account already has a read running — never falls back, since
@@ -110,14 +368,24 @@ undetected. A stuck session (below) is then reported from the failed calls
 alone, for 30 minutes after the last one, since a reopen by Evolution can't be
 seen to clear it.
 
+`"disconnectionReasonCode"` is how a dropped session is recognised on an
+Evolution that records the closes it retries (the fork, see "Which
+Evolution" above): there the stored status reads `connecting` while
+Evolution retries, and the recorded reason is what tells that from a QR waiting
+to be scanned. Stock 2.3.7 never needs it. Without the grant, the log says the
+column is unreadable and, on the fork, a dropped session reads as needing a QR
+scan rather than as **Connection lost**. A role granted before this column was
+read: run the `"Instance"` line again with it added.
+
 ```bash
 NUXT_EVOLUTION_DATABASE_URL=postgres://wamcp_search:change-me@localhost:5432/evolution
 ```
 
 ### Indexes on Evolution's tables
 
-Evolution ships `@@index([instanceId])` and nothing else — no index on
-`messageTimestamp`, none on the `key` JSONB — so reading and searching are both a
+Stock Evolution ships `@@index([instanceId])` and nothing else — no index on
+`messageTimestamp`, none on the `key` JSONB (the fork adds only the unique index
+above, which has no timestamp) — so reading and searching are both a
 sequential scan within one account. History import makes that corpus much larger than it would
 otherwise be: a number with years of conversations arrives all at once at
 pairing, rather than accumulating. The queries carry a 10-second
@@ -129,6 +397,12 @@ app):
 CREATE INDEX CONCURRENTLY IF NOT EXISTS message_instance_ts_idx
   ON "Message" ("instanceId", "messageTimestamp" DESC);
 ```
+
+The dashboard's "Last message received" and `lastInboundAt` in
+`get-connection-status` also need this index. They read the account's newest
+inbound message, newest first, and stop at the first one. Without the index that
+read would cover every message the account holds on every status poll, so the
+app leaves the time unknown and logs once that the index is missing.
 
 **Index each chat's messages by time.** This one index serves two reads:
 
@@ -170,13 +444,41 @@ or a sequential scan, `read-messages` gains nothing from it on that account, but
 keep it anyway: the chat listing still needs it. Like the indexes below, it
 lives on Evolution's table and must be re-checked after an image-tag bump.
 
+**Index the messages that link a LID to a phone number.** The app reads which
+LID chats belong to which phone numbers ([Chats addressed by
+LID](#chats-addressed-by-lid-lid)) from the few live messages that carry
+`remoteJidAlt`. Without this index that read opens every message in the
+account's LID chats; on an account with 1.9M messages it took 25 s and never
+finished inside the timeout, so its LID chats showed no phone number and were
+never merged. With it, and with the per-chat index above, the read walks the
+account's chats and the handful of rows this index holds (about 2,000 of 1.9M
+there):
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS message_lid_alt_idx
+  ON "Message" ("instanceId")
+  WHERE key ? 'remoteJidAlt';
+```
+
+The `WHERE` clause has to match the app's query word for word, or Postgres
+won't use the index; any btree index leading with `"instanceId"` under that
+exact clause counts, whatever its name. The app looks for it every ten minutes,
+uses the old read until it finds it, and logs once that it is missing. It needs
+the per-chat index above too; without that one the old read stays.
+
 **Index message text for search.** Without this index, `search-messages` and
 the dashboard's message filter read every message of the account on every
 search, and open each message's stored payload to find its text. On an account
 with 1.3M messages, that was about 330 MB read per search, and some searches
 timed out. A trigram index on the message text lets Postgres read only the
-messages that contain the words. It needs `pg_trgm`; find its schema as shown
-under `"IsOnWhatsapp"` below, and qualify the operator class the same way:
+messages that contain the words. It needs `pg_trgm`; find the schema it lives in
+and qualify the operator class with it:
+
+```sql
+-- where pg_trgm lives; the Telegram bridge installs it in the telegram schema
+SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+WHERE e.extname = 'pg_trgm';
+```
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS message_body_trgm
@@ -209,6 +511,13 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS message_body_trgm
 ANALYZE "Message";
 ```
 
+Replace `telegram` with the schema the first query names. Without the
+qualifier, the statement fails with `operator class "gin_trgm_ops" does not
+exist for access method "gin"`. If the query returns no row, run
+`CREATE EXTENSION pg_trgm SCHEMA public;` first and use `public.gin_trgm_ops`.
+An index built on the `telegram` copy depends on that schema: dropping it with
+`CASCADE` drops this index too, without a word.
+
 Copy the expression exactly. Postgres uses the index only for a query whose
 expression is identical to it, and the app's searches use this one. A copy that
 differs in any arm or in their order is never used, and searches stay as slow as
@@ -228,8 +537,11 @@ What to expect:
 - It costs disk (expect something like 1–2 GB on a table of a few million
   messages) and a little time on every insert.
 
-Check `indisvalid` as for the `"IsOnWhatsapp"` index below. To see that searches
-use it, run a typical two-word search on your largest account:
+Check that
+`SELECT indisvalid FROM pg_index WHERE indexrelid = 'message_body_trgm'::regclass`
+is `t`. A failed concurrent build leaves an invalid index behind; drop it with
+`DROP INDEX CONCURRENTLY` and build it again. To see that searches use it, run
+a typical two-word search on your largest account:
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -258,31 +570,35 @@ The first reads every row. Run it at a quiet hour.
 Two more changes, both for Evolution's own queries rather than this app's. Make
 them as a superuser too.
 
-**Index `"IsOnWhatsapp"."jidOptions"`.** With `DATABASE_SAVE_IS_ON_WHATSAPP` on,
-Evolution looks numbers up with
+**Index `"IsOnWhatsapp"."jidOptions"` (stock 2.3.7 only).** With
+`DATABASE_SAVE_IS_ON_WHATSAPP` on, stock 2.3.7 looks numbers up with
 `WHERE "jidOptions"::text LIKE $1 OR "remoteJid" = $2`. `"remoteJid"` has a
 unique index, but `"jidOptions"` has none, so every lookup reads the whole
 table. On one deployment it was the most expensive statement on the server. A
 trigram index lets Postgres answer the `OR` with a `BitmapOr` instead:
 
 ```sql
--- where pg_trgm lives; the Telegram bridge installs it in the telegram schema
-SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
-WHERE e.extname = 'pg_trgm';
-
 CREATE INDEX CONCURRENTLY IF NOT EXISTS isonwhatsapp_jidoptions_trgm
   ON "IsOnWhatsapp" USING gin ("jidOptions" telegram.gin_trgm_ops);
 ```
 
-Qualify `gin_trgm_ops` with the schema the first query names. Without the
-qualifier, the statement fails with `operator class "gin_trgm_ops" does not
-exist for access method "gin"`. If the query returns no row, run
-`CREATE EXTENSION pg_trgm SCHEMA public;` first and use `public.gin_trgm_ops`.
-An index built on the `telegram` copy depends on that schema: dropping it with
-`CASCADE` drops this index too, without a word. Check that
-`SELECT indisvalid FROM pg_index WHERE indexrelid = 'isonwhatsapp_jidoptions_trgm'::regclass`
-is `t`. A failed concurrent build leaves an invalid index behind; drop it with
-`DROP INDEX CONCURRENTLY` and build it again.
+Qualify `gin_trgm_ops` as for `message_body_trgm` above, and check
+`indisvalid` the same way.
+
+Don't build it on the fork. Since 3.0.0 the fork matches whole `jidOptions`
+entries instead of a `LIKE`, served by its own index
+(`IsOnWhatsapp_jidOptions_elements_idx`, created by its migrations;
+[#32](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/32)).
+On the fork the trigram index is never used, and it slows every write to the
+table. Its 3.4.1 migration drops `isonwhatsapp_jidoptions_trgm`; that plain
+`DROP INDEX` waits for queries already running on `"IsOnWhatsapp"`, so on a busy
+server drop it yourself first, and the migration then does nothing:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS isonwhatsapp_jidoptions_trgm;
+```
+
+After moving from stock 2.3.7 to the fork, drop it the same way.
 
 **Vacuum `"Message"` more often.** Counting an account's messages is an
 index-only scan, which skips the table only for pages the visibility map marks
@@ -296,15 +612,27 @@ ALTER TABLE "Message" SET (autovacuum_vacuum_insert_scale_factor = 0.01,
                            autovacuum_vacuum_scale_factor = 0.05);
 ```
 
+The app applies this itself, once, in its migration `0025_message_autovacuum`,
+when `"Message"` is in the app's own database (`NUXT_DATABASE_URL`) and the
+app's role owns it — the default compose file, the all-in-one image and the
+Railway template. Otherwise it skips, never failing the boot, and the boot log
+says why (`[app-db] "Message" autovacuum settings …`). Run the statement above
+yourself when it skipped: Evolution on a separate database, a role that doesn't
+own the table, `"Message"` not created yet when the app first started, or the
+table recreated by an Evolution upgrade since. Check with
+`SELECT reloptions FROM pg_class WHERE oid = '"Message"'::regclass`.
+
 `SELECT relallvisible::float / relpages FROM pg_class WHERE oid = '"Message"'::regclass`
 should then stay close to 1.
 
-The trigram index and these storage parameters live on Evolution's tables, as
-`message_instance_ts_idx`, `message_instance_chat_ts_idx` and
-`message_body_trgm` do. They survive restarts, but a Prisma migration that
-recreates either table drops them without any warning. Re-check all five after
-bumping Evolution's image tag. Both trigram indexes use `pg_trgm`'s operator
-class, so dropping the schema it lives in with `CASCADE` drops both.
+These storage parameters live on Evolution's tables, as
+`message_instance_ts_idx`, `message_instance_chat_ts_idx`,
+`message_lid_alt_idx`, `message_body_trgm` and, on stock 2.3.7,
+`isonwhatsapp_jidoptions_trgm` do. They survive restarts, but a
+Prisma migration that recreates either table drops them without any warning.
+Re-check them all after
+bumping Evolution's image tag. The trigram indexes use `pg_trgm`'s operator
+class, so dropping the schema it lives in with `CASCADE` drops them.
 
 Worth knowing before you go looking for a bug:
 
@@ -375,10 +703,12 @@ Worth knowing before you go looking for a bug:
   GRANT CONNECT ON DATABASE evolution TO evo_reader;
   GRANT USAGE ON SCHEMA public TO evo_reader;
   GRANT SELECT ON "Message" TO evo_reader;
-  GRANT SELECT ("id", "connectionStatus", "ownerJid", "profileName", "profilePicUrl", "number", "disconnectionAt", "updatedAt")
+  GRANT SELECT ("id", "connectionStatus", "ownerJid", "profileName", "profilePicUrl", "number", "disconnectionAt", "disconnectionReasonCode", "updatedAt")
     ON "Instance" TO evo_reader;
   GRANT SELECT ("instanceId") ON "Chat", "Contact" TO evo_reader;
   GRANT SELECT ("remoteJid", "name") ON "Chat" TO evo_reader;
+  -- Send acknowledgements, for stuck-session detection.
+  GRANT SELECT ("messageId", "instanceId", "status") ON "MessageUpdate" TO evo_reader;
   ```
 
   It is checked before it is stored — including that `"Message"` is actually
@@ -388,6 +718,81 @@ Worth knowing before you go looking for a bug:
 On Railway, Evolution's Postgres is its own service — use its private URL, and
 note the port there is whatever that service actually listens on (see [Pin the
 ports](deploy-railway.md#pin-the-ports)).
+
+## Downloading media
+
+`read-messages` marks a message that carries a file with `hasMedia: true`,
+`mediaType` (`image`, `video`, `video-note`, `audio`, `voice`, `document` or
+`sticker`), `mimetype`, and — when the sender's device said — `fileName` and
+`fileSize`. These keys are additive: a message without a file carries none of
+them. `download-whatsapp-media` fetches the file by the chat's `jid` and the message `id`.
+
+- **Opt-in per token.** Not included in "All actions", so no existing token gains
+  it on an upgrade: tick it under *Opt-in actions* in the token's scope, in
+  either mode. Chat scope applies as for every read — the chat is checked, then
+  the message is looked up **inside** that chat.
+- **Never stored.** Each call downloads the file through Evolution's
+  `/chat/getBase64FromMediaMessage` and hands it straight back; nothing is
+  written to disk. That route answers with the whole file as base64 inside one
+  JSON body, so the file is held in memory while it passes through — bounded,
+  below — rather than streamed as Telegram's is. The app decodes the base64 as
+  the answer streams in, so one download holds the file about once (measured
+  peak about 60 MB for a 25 MiB file, including short-lived buffers; briefly
+  about twice the file when Evolution's answer arrives compressed or without a
+  length, since the pieces are then joined at the end); with
+  three downloads at once, plan for about 200 MB of headroom in the web
+  process, or lower `NUXT_MEDIA_MAX_BYTES`. An inline result (5 MiB at most)
+  also holds the base64 copy MCP sends. Evolution's
+  answer is read with a byte cap, so a file larger than its sender claimed is
+  cut off rather than buffered, and at most three downloads run at once per web
+  process, one per connection (more answer 429). A download keeps its slot
+  while the file is fetched from Evolution (at most 90 seconds) and then until
+  it has reached the caller — by link, or inside the tool result — at most five
+  more minutes, a link cut off sooner if the caller takes under 64 KiB in any
+  30 seconds — so the three bound the files held too. Evolution itself is not bounded by this: it
+  downloads and base64-encodes the whole file before answering, whatever its
+  size (WhatsApp documents go up to 2 GB, and the sender's stated size may be
+  missing or wrong), so size Evolution's memory for the largest files your
+  accounts receive.
+- **Small files inline, larger ones by link.** Up to `NUXT_MEDIA_INLINE_MAX_BYTES`
+  (5 MiB) the file is in the tool result — images as images, anything else as an
+  embedded file. Up to `NUXT_MEDIA_MAX_BYTES` (25 MiB) the tool returns a `url`
+  under `/mcp-media/` instead: signed, valid ten minutes, and followed only with
+  the **same** connector token in the `Authorization` header, after the same
+  scope checks run again. It holds no bytes; following it downloads the file
+  then. Larger files are refused, quoting the size when it is known. The link needs a client that can send that header: one that puts the token in
+  the URL path (`/mcp/<token>`) cannot follow it and should ask for
+  `delivery: "inline"`. Links need `NUXT_PUBLIC_APP_URL`; they are sealed with
+  `NUXT_MEDIA_URL_SECRET`, or a random key per process when it is unset (links
+  then end on restart; set it for several replicas). The hosted offering issues
+  no links without it. Behind a proxy that only
+  forwards `/mcp`, forward `/mcp-media/` too.
+- **Costly.** Each call counts against the token's and organization's
+  budgets and the per-connection budget for costly tools
+  (`NUXT_MCP_RATE_EXPENSIVE_PER_MINUTE`); each followed link counts against the
+  costly-tools budget again, since that is when the file is fetched. Both are
+  recorded in tool-call history like any call.
+- **Message ids that repeat.** A message id is the sender's choice, so two
+  chats can hold messages with the same id. The app finds the message inside
+  the token's chats and sends Evolution its full key (chat, id and direction).
+  Stock 2.3.7 downloads from the message the app sends, and
+  evolution-api-reforged from 3.3.2 reloads the message by that full key. Older
+  reforged releases (3.0–3.3.1) reload by the id alone and can fetch another
+  chat's file; the app compares the file's SHA-256 with the one WhatsApp
+  recorded on the message and refuses a mismatch (409) without returning
+  anything. Update to 3.3.2 or later.
+- **Not downloadable:** view-once media; a message whose file reference
+  points somewhere other than WhatsApp's media servers (the stored message is
+  the sender's, and Evolution would fetch whatever address it names — refused
+  with 422); a message that records no file location at all (seen on messages
+  from WhatsApp's own account, `0@s.whatsapp.net` — not marked `hasMedia`); on
+  evolution-api-reforged, a wrapped message such as a photo sent as part of an
+  album or an edited message (it reloads the stored row and does not unwrap it,
+  where stock 2.3.7 downloads the unwrapped node the app sends — 422; album
+  items: [reforged#91](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/91));
+  and old media WhatsApp no longer holds — Evolution asks the phone to re-upload
+  expired media, which works only while the phone is online and still has it.
+  In testing, most media more than a couple of weeks old had expired.
 
 ## Chats addressed by LID (`…@lid`)
 
@@ -458,11 +863,12 @@ a note. It keeps reaching only that half until you tick the row, and the model
 is told part of the conversation is outside its scope. A link never lets a
 token reach an id that wasn't ticked.
 
-On a bring-your-own Evolution server with `DATABASE_SAVE_IS_ON_WHATSAPP=true`,
-Evolution may resolve a LID to the phone-number JID it has linked it to. For a
-token scoped only to the LID chat, sending to that LID is then refused, because
-the message would go to the phone-number id. The refusal says so. Ticking the
-person's row so both ids are included, or turning the setting off, avoids it.
+With Evolution's on-WhatsApp cache on (`DATABASE_SAVE_IS_ON_WHATSAPP=true`, our
+deployments' setting, and the fork image's default even when unset), Evolution
+may resolve a LID to the phone-number JID it has linked it to. For a token
+scoped only to the LID chat, sending to that LID is then refused, because the
+message would go to the phone-number id. The refusal says so. Ticking the
+person's row so both ids are included avoids it.
 
 ## Stuck reconnecting (`conflict: replaced`)
 
@@ -473,6 +879,22 @@ Two sockets are logging in with the same credentials and replacing each other.
 Evolution 2.3.7 retries a 440 close at once with no backoff, and replaces its
 client without ending the old socket, so nothing inside Evolution ends it. The
 stored status reads `open` throughout.
+
+On the fork, Evolution no longer makes a second socket itself (see "Which
+Evolution"), and it retries a 440 with the same backoff as any other close.
+What's left is a second client using the same session: another Evolution
+pointed at the same `instances` volume or database, for example a staging copy,
+or an old container still running. Stop that one first; restarting ours alone
+starts the fight again.
+
+After `RECONNECT_CONFLICT_LIMIT` 440s in a row (default 10), the fork stops
+retrying and keeps the session. The row reads `close` with code 440. A restart
+does **not** bring such an account back, because Evolution only auto-connects
+rows that are `open` or `connecting`. Once the other client is gone, have an
+admin (or the member who created the connection) open its page in the app. It
+shows the pairing screen, whose first request asks Evolution to connect, and
+Evolution resumes the kept session without a QR scan. The app doesn't yet say
+that another client was holding the session.
 
 **Fix: restart the Evolution service.** On boot it reconnects every account whose
 status is `open` or `connecting` with one socket each. Every account drops
@@ -518,14 +940,39 @@ is needed. Reconnect in the app cannot help: it acts only on a `close` socket.
 The app detects it from the failures themselves. A send or a group lookup that
 Evolution answers with `Connection Closed` (or `not connected` / `connection
 lost`) records the time on the connection (`socket_dead_seen_at`, at most once a
-minute). A status read that finds the account `open` live and stored, with no
+minute). So do sends Evolution accepts but WhatsApp never acknowledges: on a
+wedged account a send still answers 200, but its stored row stays `PENDING`.
+Ten minutes after each send the app reads that status back — the `"Message"`
+row and, while that still says `PENDING`, the send's receipts in
+`"MessageUpdate"`, since Evolution often records an ack there without updating
+the row. A role without the `"MessageUpdate"` grant above gets no signal from
+sends at all, rather than false alarms. Three sends to people in a row still
+`PENDING` record the time of the latest send. One stray `PENDING` changes
+nothing — they happen on healthy accounts too. Neither does a send still `PENDING`
+when a message has arrived since it, and a message arriving between two
+misses starts the count again: received messages come in over the same
+socket, so they prove it works — receipts for some contacts are only written
+when that contact's next message arrives, minutes late. A group send still `PENDING`
+counts for nothing either way: on healthy accounts about one group send in
+eight never gets a receipt recorded, while sends to people always do. A group
+send that is acknowledged still counts as proof the socket works. This check needs
+`message_instance_ts_idx` (see "Indexes on Evolution's tables"). A status read
+that finds the account `open` live and stored, with no
 socket opened since — judged from the `"Instance"` row's `"updatedAt"`, which
 Evolution writes on every open — marks it **Stuck** on the dashboard, and
 `get-connection-status` returns `stalled: true`. With `NUXT_OPS_ALERT_EMAIL` set
-the operator is mailed straight away; after the usual ten-minute grace,
-everyone who can reach the connection is emailed that the service needs
-restarting (see [alerts.md](alerts.md)). The record clears when WhatsApp next
-answers a send or a group lookup (even with a refusal), when Evolution reopens
+the operator is mailed straight away; after two hours (longer than the usual
+ten minutes, since a stuck socket is inferred rather than read), everyone who
+can reach the connection is emailed that the service needs
+restarting (see [alerts.md](alerts.md)). The operator mail says which evidence
+it was. A `Connection Closed` is proof, and the fix is the restart. Unacknowledged
+sends are an inference: an Evolution server that drops or delays receipts
+(the fork before 3.3.0, stock 2.3.7) produces the same reading on a healthy
+account. So that mail asks you to check the server version and the sends'
+`"Message"` / `"MessageUpdate"` rows before restarting every account on it.
+The record clears when WhatsApp next
+acknowledges a send (a receipt past `PENDING`) or answers a group lookup
+(even with a refusal), when a message is received after it, when Evolution reopens
 the socket, or when the account is next read as not `open`.
 
 Limits: it needs the message database URL — without it a stuck session cannot
@@ -535,6 +982,43 @@ failed calls alone, for 30 minutes after the last one. `Timed Out` is not
 counted, since a healthy socket can answer it too. A webhook delivery never
 records anything (deliveries are unsigned). And it is found only by a call that
 needs the socket: an account nobody sends from waits for its next group lookup.
+
+## Evolution's own health report
+
+The two sections above describe how the app infers a loop and a stuck socket
+from outside Evolution. From 3.3.0 the fork reports both itself: every
+`connectionState` answer, which the app already reads for the live state,
+carries a `health` object with a verdict (`ok`, `reconnecting`, `looping`,
+`stalled`, `closed`) and its reasons. The app reads it on every status read, at
+no extra cost, and maps it like this:
+
+| The app reports | Evolution's report |
+|---|---|
+| `flapping` (Reconnecting over and over) | verdict `looping`: three drops of an open socket, or two `conflict: replaced`, in ten minutes |
+| `stalled` (Stuck) | verdict `stalled`: the state reads `open`, and the websocket is closed, nothing has arrived for two keep-alive intervals, the event queue is stuck, or a send to a person went unacknowledged with nothing received since |
+| `lastInboundAt` | `inbound.lastMessageAt`: when Evolution received the last message, while it has one (empty after an Evolution restart until something arrives) |
+
+`NUXT_EVOLUTION_HEALTH` says which one decides:
+
+- **`compare` (the default).** The app's own signals decide, as before, and
+  every disagreement with Evolution's report is logged once when it starts,
+  changes and ends, by connection id:
+  `[evolution-health] connection <id>: stalled app=false evolution=true (verdict stalled, reasons keepalive_silent, …); the app's signals decide`.
+  A `sessionLost` line compares the app's dropped-session reading with
+  Evolution retrying a close; the report cannot say whether the phone is still
+  linked (an unscanned QR retries too), so that one is never taken from it.
+- **`use`.** Evolution's report decides `flapping`, `stalled` and
+  `lastInboundAt`; the app's signals are still computed and compared. Grace
+  periods, recipients and mails are unchanged.
+
+To confirm the comparison is running, look for the line each web process
+logs once per Evolution server, at its first status read:
+`[evolution-health] reading the deployment's Evolution's health report (version 2); comparing only, the app's signals decide`.
+A server without a report logs `… reports no health …` instead.
+
+A server without the report (stock 2.3.7, the fork before 3.3.0, a rollback)
+always keeps the app's own signals, whatever the setting. So does a report the
+app cannot read. Evolution not answering at all is `unknown`, as before.
 
 ## Connections never paired are removed after an hour
 
@@ -602,14 +1086,22 @@ re-import can write a second copy of a message Evolution already holds (see
 [Reading and searching messages](#reading-and-searching-messages)), but reads and
 searches collapse copies by `key.id`, so each message is still reported once.
 
-Watch it land with `pnpm services:logs` while scanning:
+Watch it land with `pnpm services:logs` while scanning. The fork (since 3.2.0) logs
+each batch at INFO, with its date range and what was stored:
 
 ```
-recv 412 chats, 1180 contacts, 39204 msgs (is latest: false, progress: 34%), type: 2
+history batch: type=2 msgs=4976 chats=434 contacts=450 progress=79 isLatest=false from=2024-09-20T14:36:26.000Z to=2025-12-30T03:40:50.000Z
+history batch stored: type=2 inserted=4381 failed=0 skippedKnown=0 skippedIncomplete=595 skippedOutOfRange=0
 ```
 
-`type: 2` is a full sync, `type: 3` is the recent-only one. Anything but `2` means
-`syncFullHistory` never reached the socket.
+Stock 2.3.7 logs only at VERBOSE: `recv 412 chats, 1180 contacts, 39204 msgs
+(is latest: false, progress: 34%), type: 2`.
+
+`type=2` is a full sync, `type=3` is the recent-only one. Anything but `2` means
+`syncFullHistory` never reached the socket. `skippedIncomplete` counts system
+events with no content, such as the encryption notice or "X created the group".
+Their dates can reach back years before the oldest real message, so a batch's
+`from` is not how far back the stored messages go.
 
 The connection's page shows it too, to whoever scanned: after the scan it reads
 **Importing your WhatsApp history** with message and chat counts climbing, and
@@ -621,12 +1113,16 @@ Caveats worth knowing before you rely on it:
 
 - **Media is not downloaded.** History gives message records; the bytes still need
   `getBase64FromMediaMessage` per message.
-- **Depth is whatever the phone volunteers.** `syncFullHistory` asks for
-  everything; it is not a guarantee of everything.
+- **Depth is whatever the phone holds.** On the fork, the import reaches the
+  start of the phone's own history. A phone where WhatsApp was set up or
+  restored without older chats has nothing older to send. A stock 2.3.7 server
+  stops at one year even when the phone holds more.
 - **Groups come too.** `syncFullHistory` overrides Evolution's group filter, so
   group chats appear in `list-chats` and in the token scope picker.
-- **Reads get slower as it grows.** Evolution indexes its `Message` table on
-  `instanceId` only; `remoteJid` lives inside a JSONB column with no index.
+- **Reads get slower as it grows.** Stock Evolution indexes its `Message` table
+  on `instanceId` only; `remoteJid` lives inside a JSONB column with no index
+  (the fork's unique index adds no timestamp). See
+  [Indexes on Evolution's tables](#indexes-on-evolutions-tables).
 
 ### Recent history only
 

@@ -39,7 +39,7 @@ cut that short.
 | Web app | this release | `3000`, or `$PORT` — the only port to publish |
 | Postgres | 16 (Alpine's `postgresql16`) | loopback, port `5432` |
 | Redis | 8.2.9 | `127.0.0.1:6379` |
-| Evolution API | v2.3.7 | `18080` |
+| Evolution API | 3.4.1 ([evolution-api-reforged](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged)) | `18080` |
 | Telegram bridge | this release | `18095` |
 
 The image is built on Evolution's own image, so Evolution runs exactly as it
@@ -113,6 +113,15 @@ deliberate edit of the tag. `:1` gets a release only once it has been tested and
 promoted; `:beta` gets each one as soon as it is published, for anyone who wants
 to try it early. See [Releases](releases.md).
 
+**From a release that ran stock Evolution 2.3.7** (both this image and Compose
+now run our fork, `evolution-api-reforged`): at its first start the fork
+deduplicates `"Message"` and adds a unique index, blocking writes to the table
+until it's done. With more than a few hundred thousand messages, build the index
+first, with the old release still running: see [WhatsApp](whatsapp.md) "Moving
+from stock Evolution 2.3.7". Compose's `EVOLUTION_API_KEY` must be set (it
+already has to be), and the fork refuses to start on an empty key or one of the
+example keys from Evolution's docs. This image generates its own key.
+
 ### When to use Compose instead
 
 Choose Compose when you want to restart, upgrade or back up one service without
@@ -166,7 +175,7 @@ on.
 | `web` | `ghcr.io/ju-li/automata-mcp-web:1` | — | `WEB_PORT` → 3000 |
 | `postgres` | `postgres:16.15-alpine` | — | no |
 | `redis` | `redis:8.2.9-alpine` | `whatsapp` | no |
-| `evolution` | `evoapicloud/evolution-api:v2.3.7` | `whatsapp` | no |
+| `evolution` | `ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.4.1` (digest-pinned) | `whatsapp` | no |
 | `telegram-bridge` | `ghcr.io/ju-li/automata-mcp-telegram-bridge:1` | `telegram` | no |
 
 Only the web app is published. Everything else, including the webhooks
@@ -216,6 +225,18 @@ Plans and billing are off on a self-hosted deployment: there is no plan picker,
 no Billing page, and no limit on connections, tokens or members. They exist only
 for the hosted offering, behind `NUXT_CLOUD_URL` — see [billing.md](billing.md) —
 and you never need to set it.
+
+**First-run setup.** Whoever signs up and creates a new organization is walked
+through it once: pick a connector, name it and add its credentials, scan the QR
+code (WhatsApp and Telegram), create the first connector token. The last step
+on a self-hosted install offers update mail — breaking changes and security
+advisories only, no marketing. Nothing leaves your install unless the admin
+submits an address there; it is then posted with the install's version to
+`https://billing.getautomata.app/self-host/updates`. Set
+`NUXT_SELF_HOST_UPDATES_URL=off` to hide the offer. Invited members and
+accounts that existed before this release never see the setup, and it is offered
+only until a connector is picked: someone who leaves part-way comes back to the
+ordinary screens.
 
 **`ALLOW_PRIVATE_TARGETS=true` with `SIGNUP=open` is the risky
 combination**, with Compose and the single container alike. Any stranger who
@@ -324,7 +345,7 @@ server for everyone else:
 |---|---|---|
 | `NUXT_MCP_RATE_TOKEN_PER_MINUTE` | `120` | every request, per connector token |
 | `NUXT_MCP_RATE_ORG_PER_MINUTE` | `600` | every request, per organization (all its tokens together) |
-| `NUXT_MCP_RATE_EXPENSIVE_PER_MINUTE` | `30` | costly tools only, per connection: `search-messages`, `search-telegram-messages`, `search-emails` with `text`, and `run-query` without `explain` |
+| `NUXT_MCP_RATE_EXPENSIVE_PER_MINUTE` | `30` | costly tools only, per connection: `search-messages`, `search-telegram-messages`, `search-emails` with `text`, `run-query` without `explain`, `download-whatsapp-media` and `download-telegram-media` (each call and each followed download link) |
 
 With Compose or the single container, set them in `.env` without the `NUXT_`
 prefix (`MCP_RATE_TOKEN_PER_MINUTE`, …, and `REDIS_URL` below), as
@@ -340,8 +361,9 @@ line per budget per minute, with ids only.
 is right for a single replica. With several replicas, each counts on its own and
 the effective budget multiplies by the number of replicas. To share the counts,
 set `NUXT_REDIS_URL`. It also shares two short-lived caches (the chat listing,
-one minute; each WhatsApp connection's history setting, five minutes). Nothing
-requires it:
+one minute; each WhatsApp connection's history setting, five minutes) and each
+WhatsApp connection's last message counts (kept up to seven days, so replicas
+and the next deploy start from them). Nothing requires it:
 
 | `NUXT_REDIS_URL` | behaviour |
 |---|---|
@@ -355,7 +377,8 @@ service, which Evolution caches into:
 - Use a database number of its own, for example `redis://redis:6379/1`.
   Evolution's cache uses `/6`.
 - The app writes only keys starting with `automata:`, every one with an expiry
-  (one minute for rate-limit counts, at most five minutes for cached values). It never runs `FLUSHALL`, `FLUSHDB`, `CONFIG` or `KEYS`.
+  (one minute for rate-limit counts, at most five minutes for cached values,
+  seven days for message counts). It never runs `FLUSHALL`, `FLUSHDB`, `CONFIG` or `KEYS`.
 - The app never picks up Evolution's `CACHE_REDIS_URI` on its own. Sharing is
   your decision.
 
@@ -377,6 +400,7 @@ has.
 | `instances` | one row per connection, `kind` of `whatsapp`, `postgres`, `telegram` or `imap` |
 | `instance_assignments` | "may use, not manage" grants to members |
 | `invitations` | SHA-256 of the invitation code, address, role, expiry |
+| `invitation_instances` | connections pre-assigned to a pending member invitation, turned into assignments when it is accepted |
 | `mcp_tokens` | SHA-256 of the connector token, holder, scope, expiry, `last_used_at` |
 | `mcp_token_clients`, `mcp_tool_calls` | which MCP clients used each token, and the Telemetry tool-call history (kept 30 days) |
 | `whatsapp_groups`, `whatsapp_group_scans` | WhatsApp group names and sizes from slow, one-group-at-a-time lookups, and when each account last ran them — see [WhatsApp](whatsapp.md) |

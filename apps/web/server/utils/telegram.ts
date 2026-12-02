@@ -1,6 +1,9 @@
 import type { AppInstance } from './app-db'
 import type { McpAuth } from './mcp-auth'
-import type { ConnectionState } from '#shared/connection'
+import { assertChatAllowed, type McpScope } from './mcp-scope'
+import type { SendImage } from './send-image'
+import { findTelegramBridge, newSessionTelegramBridge, parseTelegramBridges, type DeploymentTelegramBridge } from './telegram-bridges'
+import { assertNever, type ConnectionState } from '#shared/connection'
 
 /**
  * The one client for a Telegram bridge (apps/telegram-bridge). The Telegram
@@ -14,8 +17,9 @@ import type { ConnectionState } from '#shared/connection'
  *             Pairing, state, resolve and send — every call made on a user's
  *             behalf.
  *
- * And the same cut across both: a base URL that is not this deployment's
- * `NUXT_TELEGRAM_URL` came from a user, so it is host-guarded on every request.
+ * And the same cut across both: a base URL that is none of this deployment's
+ * bridges (`NUXT_TELEGRAM_URL`, plus `NUXT_TELEGRAM_EXTRA_BRIDGES` where set)
+ * came from a user, so it is host-guarded on every request.
  *
  * Reading chats does not go through here. Messages are read from the bridge's
  * database, as `evolution-db.ts` reads Evolution's — see `telegram-db.ts`.
@@ -27,7 +31,7 @@ export interface TelegramCredentials {
   apiKey: string
   /** The bridge's id for this session (`instances.instance_id`). */
   sessionId: string
-  /** True when `baseUrl` is not the bridge this deployment is configured with. */
+  /** True when `baseUrl` is none of this deployment's bridges (`deploymentTelegramBridges`). */
   userSupplied: boolean
 }
 
@@ -37,20 +41,68 @@ export interface TelegramAdminCredentials {
   userSupplied: boolean
 }
 
+let bridgesMemo: { key: string, bridges: DeploymentTelegramBridge[] } | undefined
+
 /**
- * Whether this connection lives on the bridge this deployment configured.
+ * This deployment's Telegram bridges: `NUXT_TELEGRAM_URL` (named `default`),
+ * then any in `NUXT_TELEGRAM_EXTRA_BRIDGES` — see telegram-bridges.ts for the
+ * rules. Empty when no bridge is configured (bring-your-own only).
+ *
+ * Throws on a malformed extra list. `plugins/telegram-db-check.ts` calls this at
+ * boot so that refusal stops the server before it serves anything; every later
+ * call reads the memo. Memoised on the raw values rather than once, so nothing
+ * reads runtimeConfig at module load (the TDZ trap, see CLAUDE.md).
+ */
+export function deploymentTelegramBridges(): DeploymentTelegramBridge[] {
+  const config = useRuntimeConfig()
+  // Nuxt parses a JSON-looking NUXT_* value before it lands here (destr), so a
+  // well-formed list arrives as an array and only a malformed one as a string.
+  // Back to text either way: one parser, one set of errors.
+  const value: unknown = config.telegramExtraBridges
+  const extra = typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value)
+  const key = [config.telegramUrl, config.telegramAdminKey, config.telegramDatabaseUrl, extra].join('\u0000')
+  if (bridgesMemo?.key !== key) {
+    bridgesMemo = {
+      key,
+      bridges: parseTelegramBridges(
+        { url: config.telegramUrl, adminKey: config.telegramAdminKey, databaseUrl: config.telegramDatabaseUrl },
+        extra,
+      ),
+    }
+  }
+  return bridgesMemo.bridges
+}
+
+/**
+ * The deployment bridge a connection is on, or undefined when it is on a
+ * bring-your-own bridge (or none is configured).
+ *
+ * An empty `base_url` is the primary, as it always was: rows created before the
+ * URL was stored point at whatever `NUXT_TELEGRAM_URL` is.
+ */
+export function deploymentBridgeOf(instance: Pick<AppInstance, 'admin_key' | 'base_url'>): DeploymentTelegramBridge | undefined {
+  if (instance.admin_key) return undefined
+  const bridges = deploymentTelegramBridges()
+  if (!instance.base_url) return bridges[0]
+  return findTelegramBridge(bridges, instance.base_url)
+}
+
+/**
+ * Whether this connection lives on one of this deployment's bridges.
  *
  * The single test, as `onDeploymentServer` is for Evolution: a row carrying its
  * own admin key is definitively its own bridge, and so is one pointing anywhere
- * other than `NUXT_TELEGRAM_URL`. Origins are compared the way
- * `sameEvolutionServer` compares them, so a trailing slash does not turn a
- * deployment connection into a guarded one.
+ * other than `NUXT_TELEGRAM_URL` or an entry of `NUXT_TELEGRAM_EXTRA_BRIDGES`.
+ * Origins are compared the way `sameEvolutionServer` compares them, so a
+ * trailing slash does not turn a deployment connection into a guarded one.
+ *
+ * With no bridge configured at all, a row without its own key still counts as
+ * ours — unchanged from before there could be several.
  */
 export function onDeploymentBridge(instance: Pick<AppInstance, 'admin_key' | 'base_url'>): boolean {
   if (instance.admin_key) return false
-  const configUrl = useRuntimeConfig().telegramUrl
-  if (!instance.base_url || !configUrl) return true
-  return sameEvolutionServer(instance.base_url, configUrl)
+  if (deploymentTelegramBridges().length === 0) return true
+  return deploymentBridgeOf(instance) !== undefined
 }
 
 /**
@@ -58,9 +110,12 @@ export function onDeploymentBridge(instance: Pick<AppInstance, 'admin_key' | 'ba
  * paired with the URL it belongs to.
  *
  * A row that carries its own admin key is a bring-your-own bridge, and both
- * halves come from it. A row naming a different bridge with no key of its own
- * answers undefined rather than being completed from our configuration: sending
- * our admin key to a bridge a user chose would hand them every session on ours.
+ * halves come from it. A row on one of our bridges gets **that** bridge's key,
+ * never another of ours. A row naming a bridge that is none of ours, with no key
+ * of its own, answers undefined rather than being completed from our
+ * configuration: sending our admin key to a bridge a user chose would hand them
+ * every session on ours. No row at all (creating a connection) means the bridge
+ * that takes new connections.
  */
 export function telegramAdminCredentials(
   server?: Pick<AppInstance, 'base_url' | 'admin_key'>,
@@ -69,11 +124,10 @@ export function telegramAdminCredentials(
     if (!server.base_url) return undefined
     return { baseUrl: server.base_url, adminKey: server.admin_key, userSupplied: true }
   }
-  if (server && !onDeploymentBridge(server)) return undefined
 
-  const config = useRuntimeConfig()
-  if (!config.telegramUrl || !config.telegramAdminKey) return undefined
-  return { baseUrl: config.telegramUrl, adminKey: config.telegramAdminKey, userSupplied: false }
+  const bridge = server ? deploymentBridgeOf(server) : newSessionTelegramBridge(deploymentTelegramBridges())
+  if (!bridge?.url || !bridge.adminKey) return undefined
+  return { baseUrl: bridge.url, adminKey: bridge.adminKey, userSupplied: false }
 }
 
 /**
@@ -88,14 +142,14 @@ export function telegramAdminCredentials(
 export function telegramCredentialsForInstance(
   instance: Pick<AppInstance, 'base_url' | 'api_key' | 'instance_id'>,
 ): TelegramCredentials | undefined {
-  const configUrl = useRuntimeConfig().telegramUrl
-  const baseUrl = instance.base_url || configUrl
+  const bridges = deploymentTelegramBridges()
+  const baseUrl = instance.base_url || bridges[0]?.url
   if (!baseUrl || !instance.api_key || !instance.instance_id) return undefined
   return {
     baseUrl,
     apiKey: instance.api_key,
     sessionId: instance.instance_id,
-    userSupplied: !sameEvolutionServer(baseUrl, configUrl),
+    userSupplied: !findTelegramBridge(bridges, baseUrl),
   }
 }
 
@@ -113,13 +167,39 @@ export type BridgeSessionState = {
   heldElsewhere: boolean
   me?: { id: string, username?: string, name?: string, phone?: string }
   lastError?: string
-  stats: { chats: number, messages: number }
+  /**
+   * Absent when asked for none (`counts: 'skip'`) or when the bridge could not
+   * read them in time and has none from before (#224). `asOf` is when they were
+   * read; absent from an older bridge, which always sends counts.
+   */
+  stats?: { chats: number, messages: number, asOf?: string }
   /**
    * `backfillDays` is how far back the session's backfill reaches. Absent from a
    * bridge older than per-session caps, which is how `startTelegramPairing`
-   * tells that a cap it needs would be ignored.
+   * tells that a cap it needs would be ignored. `pendingBackfill` is absent
+   * whenever `stats` is.
    */
-  sync: { backfilling: boolean, pausedUntil?: string, dialogsSyncedAt?: string, pendingBackfill: number, backfillDays?: number }
+  sync: { backfilling: boolean, pausedUntil?: string, dialogsSyncedAt?: string, pendingBackfill?: number, backfillDays?: number }
+}
+
+/**
+ * What the bridge's state read does about counts: reuse its cache (default),
+ * read them now, or leave them out. A bridge older than #224 ignores `skip`
+ * and sends them anyway, so callers that skip must not read them.
+ */
+export type BridgeCounts = 'cached' | 'fresh' | 'skip'
+
+function stateQuery(counts: BridgeCounts): Record<string, string> | undefined {
+  switch (counts) {
+    case 'cached':
+      return undefined
+    case 'fresh':
+      return { fresh: 'counts' }
+    case 'skip':
+      return { counts: '0' }
+    default:
+      return assertNever(counts)
+  }
 }
 
 export type BridgeQr = {
@@ -134,6 +214,16 @@ export type BridgeResolved = {
   username: string | null
   known: boolean
 }
+
+/**
+ * End-to-end deadline on one media request to the bridge, body included
+ * (`applyRequestDeadline`). The bridge gives a download 120 s
+ * (`MEDIA_DOWNLOAD_DEADLINE_MS` in apps/telegram-bridge/src/sessions.ts); this
+ * allows that plus a margin, so a download the bridge would finish is never cut
+ * by the app first, and one the bridge gives up on ends here with the bridge's
+ * own answer. Change both together.
+ */
+const BRIDGE_MEDIA_DEADLINE_MS = 130_000
 
 export type BridgeSent = {
   chatId: string
@@ -178,7 +268,25 @@ type TelegramMessageContentOptions = {
   imagesOnly?: boolean
 }
 
+export type BridgeBackfill = {
+  chatId: string
+  /** Older messages fetched for this chat so far. */
+  count: number
+  /** How many it will fetch before stopping again, day limit permitting. */
+  limit: number
+}
+
 const BRIDGE_REQUEST_DEADLINE_MS = 20_000
+
+/**
+ * Unlinking and deleting a session wipe everything synced for it, after a
+ * Telegram-side logout the bridge allows 20 s to connect and 20 s to answer.
+ * The wipe runs in batches (#303) and takes as long as the account's history
+ * does — tens of seconds for a few million messages — so the ordinary deadline
+ * would give up on a delete that was going to succeed. Cut short anyway, the
+ * bridge carries on and the batches it committed stay done: a retry finishes it.
+ */
+const BRIDGE_SESSION_WIPE_DEADLINE_MS = 180_000
 
 /**
  * A `$fetch` bound to one bridge and one bearer key. Same check-not-pin caveat
@@ -207,7 +315,7 @@ export function createTelegramBridge(creds: TelegramCredentials) {
   const session = `/sessions/${encodeURIComponent(creds.sessionId)}`
 
   return {
-    state: () => client<BridgeSessionState>(`${session}/state`),
+    state: (counts: BridgeCounts = 'cached') => client<BridgeSessionState>(`${session}/state`, { query: stateQuery(counts) }),
     // `backfillDays` caps how far back this session's history is fetched; null
     // leaves the bridge's own setting. Stored by the bridge at every call.
     pair: (backfillDays: number | null) => client<BridgeSessionState>(`${session}/pair`, { method: 'POST', body: { backfillDays } }),
@@ -216,7 +324,7 @@ export function createTelegramBridge(creds: TelegramCredentials) {
     // logged here, and the bridge never stores it.
     password: (password: string) => client<BridgeSessionState>(`${session}/password`, { method: 'POST', body: { password } }),
     reconnect: () => client<BridgeSessionState>(`${session}/reconnect`, { method: 'POST' }),
-    logout: () => client<BridgeSessionState>(`${session}/logout`, { method: 'POST' }),
+    logout: () => client<BridgeSessionState>(`${session}/logout`, { method: 'POST', timeout: BRIDGE_SESSION_WIPE_DEADLINE_MS }),
     resolve: (query: string) => client<BridgeResolved>(`${session}/resolve`, { method: 'POST', body: { query } }),
     image: (chatId: string, messageId: number) => client<{ mimeType: string, size: number, data: string }>(
       `${session}/image`, { method: 'POST', body: { chatId, messageId } },
@@ -227,6 +335,24 @@ export function createTelegramBridge(creds: TelegramCredentials) {
       }),
     send: (chatId: string, text: string, replyToMessageId?: number) =>
       client<BridgeSent>(`${session}/send`, { method: 'POST', body: { chatId, text, replyToMessageId } }),
+    // More older history for one chat whose backfill stopped at its message
+    // count. The bridge stores it and fetches at backfill's own pace.
+    backfill: (chatId: string) => client<BridgeBackfill>(`${session}/backfill`, { method: 'POST', body: { chatId } }),
+    // One photo as base64 in JSON, like every other bridge route; the bridge
+    // caps this route's body to fit `MAX_SEND_IMAGE_BYTES`. Longer deadline:
+    // the bridge answers only once Telegram has the upload.
+    sendPhoto: (chatId: string, image: SendImage, caption: string) => client<BridgeSent>(`${session}/send-photo`, {
+      method: 'POST',
+      body: { chatId, caption, mimeType: image.mimeType, image: image.bytes.toString('base64') },
+      timeout: 90_000,
+    }),
+    // The file as a byte stream, never read here: callers pipe it or read it
+    // capped (telegram-media.ts). Metadata comes in the bridge's x-media-* headers.
+    media: (chatId: string, messageId: number, maxBytes: number, signal?: AbortSignal) => openMediaStream(client, `${session}/media`, {
+      query: { chatId, messageId, maxBytes },
+      timeout: BRIDGE_MEDIA_DEADLINE_MS,
+      ...(signal && { signal }),
+    }),
     webhook: (url: string, headers: Record<string, string>) => client(`${session}/webhook`, { method: 'PUT', body: { url, headers } }),
   }
 }
@@ -246,7 +372,7 @@ export function createTelegramAdminBridge(creds: TelegramAdminCredentials) {
   const client = bridgeFetch(creds.baseUrl, creds.adminKey, creds.userSupplied)
   return {
     createSession: (name: string) => client<{ id: string, name: string, apiKey: string }>('/sessions', { method: 'POST', body: { name } }),
-    deleteSession: (id: string) => client(`/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    deleteSession: (id: string) => client(`/sessions/${encodeURIComponent(id)}`, { method: 'DELETE', timeout: BRIDGE_SESSION_WIPE_DEADLINE_MS }),
   }
 }
 
@@ -277,6 +403,16 @@ export function isTelegramNotConfigured(error: unknown): boolean {
   return (error as { data?: { code?: unknown } } | undefined)?.data?.code === TELEGRAM_NOT_CONFIGURED
 }
 
+/**
+ * The bridge's generic 404 for a route it does not have: no `code`. Every 404
+ * a bridge route sends on purpose carries one, so this is a bridge older than
+ * the route the app called — never "the thing you asked for is missing".
+ */
+export function isBridgeRouteMissing(error: unknown): boolean {
+  return httpStatusOf(error) === 404
+    && (error as { data?: { code?: unknown } } | undefined)?.data?.code === undefined
+}
+
 /** Written for whoever can act on it, which is whoever runs the bridge. */
 export function telegramNotConfiguredMessage(action?: string): string {
   return `${action ? `Could not ${action}: ` : ''}Telegram is not set up on this deployment yet. `
@@ -289,9 +425,10 @@ export function telegramNotConfiguredMessage(action?: string): string {
  * to say so before anyone clicks.
  *
  * `absent` means no default bridge is configured at all; `unconfigured` means it
- * runs without API credentials. Only ever asks `NUXT_TELEGRAM_URL` — a bridge a
- * user supplied is probed when they create on it, not from here — and only its
- * public `/health`, so no key is sent. A bridge from before credentials became
+ * runs without API credentials. Only ever asks the deployment bridge that takes
+ * new connections (`NUXT_TELEGRAM_URL`, unless an extra bridge has
+ * `newSessions`) — a bridge a user supplied is probed when they create on it,
+ * not from here — and only its public `/health`, so no key is sent. A bridge from before credentials became
  * optional answers `{ ok: true }` with no `telegram` field; it could not have
  * started without them, so that reads as ready.
  */
@@ -306,7 +443,7 @@ export async function deploymentBridgeReadiness(): Promise<BridgeReadiness> {
     return health?.telegram === 'unconfigured' ? 'unconfigured' : 'ready'
   }
   catch (error) {
-    console.error(`[telegram] the deployment bridge did not answer /health: ${httpStatusOf(error) ?? (error as Error | undefined)?.message}`)
+    console.error(`[telegram] the deployment bridge for new connections (${newSessionTelegramBridge(deploymentTelegramBridges())?.name ?? 'unknown'}) did not answer /health: ${httpStatusOf(error) ?? (error as Error | undefined)?.message}`)
     return 'unreachable'
   }
 }
@@ -322,6 +459,34 @@ export async function deploymentBridgeReadiness(): Promise<BridgeReadiness> {
  * same `try` (a half-provisioned row, an app-database outage) are already shaped
  * for the browser and pass through unchanged.
  */
+/**
+ * The chat a send goes to, checked against the token's scope. A username is
+ * resolved through the bridge **before** the check, so a scoped token cannot
+ * reach by name a chat it could not reach by id; a bridge that cannot answer
+ * refuses the send rather than skipping the check. `what` words the refusal.
+ */
+export async function resolveTelegramSendTarget(
+  bridge: TelegramBridge,
+  scope: McpScope,
+  recipient: { chatId?: string, username?: string },
+  what: 'message' | 'image',
+): Promise<string> {
+  let target: string
+  if (recipient.chatId) {
+    target = recipient.chatId
+  }
+  else {
+    try {
+      target = (await bridge.resolve(recipient.username!)).chatId
+    }
+    catch (error) {
+      relayBridgeError(error, `look up that recipient, so the ${what} was not sent`)
+    }
+  }
+  assertChatAllowed(scope, target)
+  return target
+}
+
 export function relayBridgeError(error: unknown, action: string): never {
   if (isError(error)) throw error
   const status = httpStatusOf(error)
@@ -355,30 +520,59 @@ export type TelegramStatus = {
   username?: string
   number?: string
   error?: string
-  stats: { messages: number, chats: number }
-  /** `historyDays`: how far back this account's history is fetched, in days. Absent from an older bridge. */
-  sync?: { backfilling: boolean, pendingBackfill: number, dialogsSyncedAt?: string, pausedUntil?: string, historyDays?: number }
+  /**
+   * Synced chats and messages. Absent when they could not be read — the bridge
+   * unreachable, or its count too slow with nothing read before — which means
+   * unknown, never 0 (#224, the rule WhatsApp follows since #156). `asOf`: when
+   * the bridge read them.
+   */
+  stats?: { messages: number, chats: number, asOf?: string }
+  /**
+   * `historyDays`: how far back this account's history is fetched, in days.
+   * Absent from an older bridge. `pendingBackfill` is absent whenever `stats` is.
+   */
+  sync?: { backfilling: boolean, pendingBackfill?: number, dialogsSyncedAt?: string, pausedUntil?: string, historyDays?: number }
 }
+
+/** `TelegramStatus` without counts — what health checks read. */
+export type TelegramHealth = Omit<TelegramStatus, 'stats' | 'sync'>
 
 /**
  * A Telegram connection's state, from its bridge. Never throws: a bridge that
  * cannot be asked is `unknown` — not `close`, which reads as "not linked" and is
  * the wrong instruction — so the listing and the dashboard always render.
+ *
+ * `freshCounts` asks the bridge to read the counts now rather than from its
+ * cache. A slow count leaves `stats` out (or older, per `asOf`), never fails.
  */
-export async function getTelegramStatus(instance: AppInstance): Promise<TelegramStatus> {
-  const empty = { messages: 0, chats: 0 }
+export async function getTelegramStatus(instance: AppInstance, options: { freshCounts?: boolean } = {}): Promise<TelegramStatus> {
+  return await readTelegramStatus(instance, options.freshCounts ? 'fresh' : 'cached')
+}
+
+/**
+ * The state alone, for the alert sweep and the webhook: they run per connection
+ * every five minutes and read none of the counts, so they must not cause one to
+ * be computed (#224) — the counterpart of WhatsApp's `getInstanceHealth`. An
+ * older bridge ignores `counts=0` and sends counts anyway; they are dropped.
+ */
+export async function getTelegramHealth(instance: AppInstance): Promise<TelegramHealth> {
+  const { stats: _stats, sync: _sync, ...health } = await readTelegramStatus(instance, 'skip')
+  return health
+}
+
+async function readTelegramStatus(instance: AppInstance, counts: BridgeCounts): Promise<TelegramStatus> {
   const creds = telegramCredentialsForInstance(instance)
   if (!creds) {
-    return { state: 'unknown', error: 'This Telegram connection is not fully provisioned.', stats: empty }
+    return { state: 'unknown', error: 'This Telegram connection is not fully provisioned.' }
   }
 
   let bridge: BridgeSessionState
   try {
-    bridge = await createTelegramBridge(creds).state()
+    bridge = await createTelegramBridge(creds).state(counts)
   }
   catch (error) {
     console.error(`[telegram] could not read connection ${instance.id} from its bridge: ${httpStatusOf(error) ?? (error as Error | undefined)?.message}`)
-    return { state: 'unknown', error: 'Could not reach the Telegram bridge for this connection.', stats: empty }
+    return { state: 'unknown', error: 'Could not reach the Telegram bridge for this connection.' }
   }
 
   return {
@@ -394,10 +588,16 @@ export async function getTelegramStatus(instance: AppInstance): Promise<Telegram
       number: bridge.me.phone,
     }),
     ...(bridge.lastError && { error: bridge.lastError }),
-    stats: { messages: bridge.stats.messages, chats: bridge.stats.chats },
+    ...(bridge.stats && {
+      stats: {
+        messages: bridge.stats.messages,
+        chats: bridge.stats.chats,
+        ...(bridge.stats.asOf && { asOf: bridge.stats.asOf }),
+      },
+    }),
     sync: {
       backfilling: bridge.sync.backfilling,
-      pendingBackfill: bridge.sync.pendingBackfill,
+      ...(typeof bridge.sync.pendingBackfill === 'number' && { pendingBackfill: bridge.sync.pendingBackfill }),
       ...(bridge.sync.dialogsSyncedAt && { dialogsSyncedAt: bridge.sync.dialogsSyncedAt }),
       ...(bridge.sync.pausedUntil && { pausedUntil: bridge.sync.pausedUntil }),
       ...(typeof bridge.sync.backfillDays === 'number' && { historyDays: bridge.sync.backfillDays }),

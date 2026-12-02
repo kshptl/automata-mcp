@@ -27,7 +27,8 @@ export default defineKindTool({
     + 'page: when `hasMore` is true there are older messages you have not seen, so call '
     + 'again with `nextPage` and the same `chatId`, `limit` and `window`, and keep going '
     + 'until `hasMore` is false before treating the range as read. `covered` is the span '
-    + 'this page actually covers; `totalMatching` counts the messages in the range. When '
+    + 'this page actually covers; `totalMatching` counts the messages in the range — with '
+    + '`totalAtLeast` it is a lower bound, the range holds more than that. When '
     + '`history.complete` is false, the chat has older messages that were never synced: '
     + 'reaching `hasMore: false` then means you reached the oldest *synced* message, not '
     + 'the start of the conversation, and `note` says why. `history.gapSince` means edits '
@@ -35,8 +36,9 @@ export default defineKindTool({
     + '`text` is the current wording, `editedAt` says it changed, and the earlier wording '
     + 'is not available. Deleted messages are left out and counted in `deletedExcluded`; '
     + 'their text is not kept. Service messages (joins, pins, title changes) are left out '
-    + 'unless `includeService` is set, counted in `serviceMessagesExcluded`. Reactions are '
-    + 'counts on a message (`reactions`), never separate messages. A message you sent is '
+    + 'unless `includeService` is set, counted in `serviceMessagesExcluded`; with '
+    + '`excludedAtLeast` both counts are lower bounds. Reactions are '
+    + 'not kept, so a message carries no reaction data. A message you sent is '
     + 'marked `fromMe` and carries no `author`. To find a message by what it says, use '
     + 'search-telegram-messages instead of paging. Set includeMedia to return images, files, polls '
     + 'and other Telegram media alongside the messages. Use contentIndex to find an inline attachment '
@@ -85,7 +87,7 @@ export default defineKindTool({
       until: parseDateBound(until, 'until')?.toISOString() ?? (since || fetchMedia ? new Date().toISOString() : undefined),
     }
 
-    const { messages, hasMore, total, excluded } = await listTelegramMessagesPage(instance, {
+    const { messages, hasMore, total, totalAtLeast, excluded } = await listTelegramMessagesPage(instance, {
       chatId, limit, page, ...range, topicId, includeDeleted, includeService,
     })
 
@@ -96,6 +98,10 @@ export default defineKindTool({
       chat.history.gapSince ? gapNote(chat.history.gapSince) : undefined,
       chat.migratedTo
         ? `This group was upgraded to a supergroup; messages since then are in chat ${chat.migratedTo}.`
+        : undefined,
+      // A missing count must not read as "nothing was left out".
+      !excluded && !(includeDeleted && includeService)
+        ? 'Deleted and service messages are left out of this range; how many could not be counted this time.'
         : undefined,
     ].filter((note): note is string => Boolean(note))
 
@@ -108,13 +114,14 @@ export default defineKindTool({
       hasMore,
       ...(total !== undefined && {
         totalMatching: total,
-        totalPages: Math.max(1, Math.ceil(total / limit)),
+        ...(totalAtLeast ? { totalAtLeast } : { totalPages: Math.max(1, Math.ceil(total / limit)) }),
       }),
       ...(hasMore && { nextPage: page + 1 }),
       ...((range.since || range.until) && { window: range }),
       ...(covered && { covered }),
-      ...(excluded.deleted > 0 && { deletedExcluded: excluded.deleted }),
-      ...(excluded.service > 0 && { serviceMessagesExcluded: excluded.service }),
+      ...(excluded && excluded.deleted > 0 && { deletedExcluded: excluded.deleted }),
+      ...(excluded && excluded.service > 0 && { serviceMessagesExcluded: excluded.service }),
+      ...(excluded?.atLeast && (excluded.deleted > 0 || excluded.service > 0) && { excludedAtLeast: true }),
       ...((!chat.history.complete || chat.history.gapSince) && { history: chat.history }),
       ...(chat.migratedTo && { migratedTo: chat.migratedTo }),
       ...(notes.length > 0 && { note: notes.join(' ') }),
@@ -136,7 +143,7 @@ function incompleteNote(page: number, bounded: boolean): string {
 
 const STOPPED_BECAUSE: Record<NonNullable<TelegramHistory['stoppedBecause']>, string> = {
   days: 'they are older than the period this connection syncs',
-  count: 'this chat has more messages than this connection syncs per chat',
+  count: 'this chat has more messages than this connection syncs per chat (whoever manages the connection can load more from its Chats list in the web app)',
   skipped: 'the history of broadcast channels is not synced — only what arrived after the account was linked',
   inaccessible: 'Telegram did not let this account read the chat\'s history',
 }

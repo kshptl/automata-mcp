@@ -18,9 +18,13 @@
   <a href="https://railway.com/deploy/automata-or-whatsapp-telegram-sql-mcp?referralCode=HxrUPo&utm_medium=integration&utm_source=template&utm_campaign=generic"><img src="https://railway.com/button.svg" alt="Deploy on Railway"></a>
 </p>
 
-# Automata
+# Automata — PostgreSQL, WhatsApp, Telegram & Email MCP Server
 
-Automata is a free, open-source MCP server that connects AI clients such as Claude, ChatGPT and Cursor to your WhatsApp, Telegram, email and PostgreSQL, with permissions enforced chat by chat, folder by folder and table by table.
+Automata is a free, open-source PostgreSQL, WhatsApp, Telegram and email (IMAP)
+MCP server that connects Claude, ChatGPT, Cursor and other AI agents to your
+database, chats and mailbox. Every connector token is scoped table by table,
+chat by chat and folder by folder, so the AI sees only what you shared,
+whether you use the hosted version or self-host it.
 
 Many MCP servers give the AI everything the account can reach. Automata issues a
 connector token for one connection at a time and limits it to the actions,
@@ -29,13 +33,29 @@ It is for individuals and teams who want an AI assistant to read, search and
 (only if allowed) reply in their messages, mail or database. It is MIT-licensed:
 use the hosted version or run it yourself.
 
+### Why Automata: read-only and scoped by default
+
+- **PostgreSQL MCP server with table-by-table allowlists.** Every statement's
+  query plan is checked against the token's tables before a row is read;
+  queries run read-only, and writes need the `run-statement` tool granted.
+- **WhatsApp and Telegram MCP server with chat-by-chat scoping.** A token can
+  be limited to listed chats and groups; sending needs the send tool and
+  reaches only chats in scope.
+- **Read-only IMAP email access.** The AI can list, search and read mail and
+  attachments in the folders you choose. It cannot send, move, flag or delete;
+  at most it saves drafts for you to review.
+- **One token, one connection.** No tool takes an account or database
+  argument, and tokens can expire, be rotated or be revoked.
+
 [MCP tools reference](https://www.getautomata.app/docs/reference/mcp-tools) ·
 plain-text docs for AI tools: [llms.txt](https://www.getautomata.app/llms.txt),
 [llms-full.txt](https://www.getautomata.app/llms-full.txt)
 
 ## What you can connect
 
-Automata connects four kinds of account; each connection gets its own connector token.
+Automata is a PostgreSQL MCP server, a WhatsApp MCP server, a Telegram MCP
+server and an email (IMAP) MCP server in one deployment. It connects four kinds
+of account; each connection gets its own connector token.
 
 | Connector | Status | What the AI can do | How it connects | More |
 |---|---|---|---|---|
@@ -46,7 +66,10 @@ Automata connects four kinds of account; each connection gets its own connector 
 
 ## Supported AI clients
 
-Automata works with AI clients that support custom (remote) MCP connectors. These have step-by-step guides:
+The PostgreSQL MCP server, WhatsApp MCP server, Telegram MCP server and email
+MCP server work with Claude, ChatGPT, Cursor and any other AI client or agent
+that supports custom (remote) MCP connectors over streamable HTTP. These have
+step-by-step guides:
 
 - **Claude** (Claude.ai, Claude Desktop, Claude Code):
   [WhatsApp](https://www.getautomata.app/blog/how-to-connect-whatsapp-to-claude),
@@ -112,9 +135,51 @@ Every connector token is bound to exactly one connection and can do only what it
 
 Details: <https://www.getautomata.app/docs/permissions>.
 
+## PostgreSQL MCP server with per-table permissions
+
+Automata's PostgreSQL connector is a remote MCP server for Claude, ChatGPT,
+Cursor and other clients that support streamable HTTP, hosted at
+`https://mcp.getautomata.app/mcp` or self-hosted on your own domain.
+
+- **Table allowlists.** A token can be limited to listed tables. Every
+  statement's query plan is checked against that list before a row is read,
+  and `list-tables` shows only tables in scope.
+- **Read-only by default.** New PostgreSQL tokens start read-only. Queries run
+  one statement at a time in a read-only transaction, and `run-query` with
+  `explain: true` returns the plan without running the query.
+- **Writes only when granted.** `run-statement` takes one `INSERT`, `UPDATE`,
+  `DELETE` or `MERGE` and rolls it back if it would exceed a row cap. A token
+  without it cannot write.
+- **The database role is the real boundary.** Connect with a
+  [least-privilege role](https://www.getautomata.app/docs/connections/postgresql),
+  never a superuser.
+- **MIT-licensed**, hosted or self-hosted.
+
+More: [PostgreSQL MCP server](https://www.getautomata.app/postgres-mcp) ·
+[best PostgreSQL MCP servers compared](https://www.getautomata.app/blog/best-postgresql-mcp-servers).
+
+## IMAP MCP server for Gmail, iCloud, Fastmail, Zoho and Yahoo
+
+Automata's email connector is a read-only IMAP MCP server. It signs in with an
+IMAP username and an app password; presets fill in the server for Gmail,
+iCloud, Fastmail, Zoho and Yahoo, and any other IMAP server can be entered by
+hand.
+
+- **Read and search, never send.** The AI can list folders, list, search and
+  read email, and fetch attachments. The connection has no SMTP credentials,
+  so it cannot send; at most it saves a draft for you to review.
+- **Folder scoping.** A token can be limited to listed folders.
+- **Not the Gmail API.** Gmail connects over IMAP with an app password (2-Step
+  Verification on), not through Google OAuth. Microsoft 365 and Outlook.com
+  cannot be connected, because Microsoft requires OAuth for IMAP.
+- Works on the hosted version or a self-hosted deployment.
+
+More: [email connection docs](https://www.getautomata.app/docs/connections/email) ·
+[connect Claude to email](https://www.getautomata.app/blog/how-to-connect-claude-to-email).
+
 ## MCP tools
 
-Automata has 37 MCP tools; a connection only exposes the tools for its kind. Full reference: <https://www.getautomata.app/docs/reference/mcp-tools>.
+Automata has 26 MCP tools; a connection only exposes the tools for its kind. Full reference: <https://www.getautomata.app/docs/reference/mcp-tools>.
 
 | Connector | Tool | What it does |
 |---|---|---|
@@ -123,11 +188,13 @@ Automata has 37 MCP tools; a connection only exposes the tools for its kind. Ful
 | | `read-messages` | One chat's messages, newest first, paged, with optional date range |
 | | `search-messages` | Messages containing every word of a query |
 | | `send-text-message` | Send a text message (**write**) |
+| | `send-whatsapp-image` | Send a JPEG or PNG image with an optional caption (**write**) |
+| | `download-whatsapp-media` | The photo, video, voice note or file a message carries (opt-in) |
 | | `get-whatsapp-message-content` | One message's media and details, chunked for large files |
 | | `get-whatsapp-image` | A message's photo, sticker or preview thumbnail as a viewable image |
 | | `get-whatsapp-profile-picture` | A person's or group's profile picture |
 | | `get-whatsapp-group-info` | Group subject, description, settings, participants and admins |
-| | `send-whatsapp-media` | Send an image, video, audio file or document (**write**) |
+| | `send-whatsapp-file` | Send a video, audio file or document (**write**) |
 | | `send-whatsapp-reaction` | React to a message with an emoji (**write**) |
 | | `send-whatsapp-poll` | Send a poll (**write**) |
 | | `send-whatsapp-location` | Send a map pin (**write**) |
@@ -137,6 +204,8 @@ Automata has 37 MCP tools; a connection only exposes the tools for its kind. Ful
 | | `read-telegram-messages` | One chat's messages, newest first, paged |
 | | `search-telegram-messages` | Messages and captions containing every word of a query |
 | | `send-telegram-message` | Send plain text to a chat, @username or phone number (**write**) |
+| | `send-telegram-image` | Send a JPEG or PNG photo with an optional caption (**write**) |
+| | `download-telegram-media` | The photo, video, voice message or file a message carries (opt-in) |
 | Email | `get-mailbox-status` | Which mailbox, whether sync works, when it last ran |
 | | `list-mail-folders` | Folders in scope with synced and unread counts |
 | | `list-emails` | Email headers, newest first, with filters |
@@ -288,8 +357,39 @@ built from it. See [Self-hosting](docs/self-hosting.md).
 
 1. Create a connection and pair it, link it, or enter its credentials.
 2. On its dashboard, create a **connector token** and choose what it may reach.
-3. In Claude, open **Settings → Customize → Connectors → Add → Add custom connector** and paste the
-   connector URL. For Claude Code: `claude mcp add --transport http <name> <url>`.
+3. Add the connector URL to your AI client:
+   - **Claude:** open **Settings → Customize → Connectors → Add → Add custom
+     connector**, paste the connection's URL (`/mcp/<connection id>`, shown in
+     the token dialog — one URL per connection, since Claude won't add the same
+     URL twice), choose **No sign-in**, and under
+     **Request headers** add `Authorization` with the value `Bearer <token>`.
+     Request headers is still rolling out; without it, paste the connector URL
+     (`/mcp/<token>`) instead. In a Team or Enterprise organization every member
+     uses that one token. For Claude Code:
+     `claude mcp add --transport http <name> <app-url>/mcp/<connection id> --header "Authorization: Bearer <token>"`.
+   - **ChatGPT:** turn on developer mode (**Settings → Apps & Connectors →
+     Advanced settings**), create a custom connector, paste the connector URL
+     (the `/mcp/<token>` form, since ChatGPT cannot set a header) and choose no
+     authentication. Guide:
+     [ChatGPT](https://www.getautomata.app/blog/how-to-connect-chatgpt-to-whatsapp).
+   - **Cursor:** add the server to `~/.cursor/mcp.json` (or `.cursor/mcp.json`
+     in a project) and set `AUTOMATA_TOKEN` in your environment:
+
+     ```json
+     {
+       "mcpServers": {
+         "automata": {
+           "url": "https://mcp.getautomata.app/mcp",
+           "headers": {
+             "Authorization": "Bearer ${env:AUTOMATA_TOKEN}"
+           }
+         }
+       }
+     }
+     ```
+
+     Self-hosted: replace the URL with your own `https://<your-domain>/mcp`.
+
    Other clients: <https://www.getautomata.app/docs/clients>.
 
 ## Development
@@ -333,3 +433,7 @@ automated checks.
 ## License
 
 [MIT](LICENSE)
+
+## Links
+
+[![ju-li/automata-mcp MCP server](https://glama.ai/mcp/servers/ju-li/automata-mcp/badges/score.svg)](https://glama.ai/mcp/servers/ju-li/automata-mcp)

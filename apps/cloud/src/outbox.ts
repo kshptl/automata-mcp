@@ -1,3 +1,4 @@
+import { type AnalyticsErasure, PosthogError } from './analytics-erasure.ts'
 import type { Billing } from './billing.ts'
 import { BrevoError, type Crm, type SignupFacts, type Upserted, signupFactsOf } from './crm.ts'
 import type { Sql } from './db.ts'
@@ -27,15 +28,29 @@ import { describeError } from './http-error.ts'
  *   user.signed_up, user.email_changed,
  *   member.joined / .removed / .role_changed   that user
  *   plan.changed                               every member of that organization
+ *   user.deleted                               delete that user's contact
  *
  * There is no reconcile behind it, so a contact that fails for a reason that
  * may pass (no answer, 5xx, rate limit, wrong key) stops the cursor just
  * before the first event naming that user; one Brevo refuses for good is
  * recorded in cloud.crm_skipped and passed over.
+ *
+ * **analytics-erasure** — removes deleted accounts from PostHog
+ * (analytics-erasure.ts), the last step of an account deletion that used to be
+ * done by hand.
+ *
+ *   user.deleted   delete that user's person, with its events
+ *   org.deleted    unset the name on that organization's group
+ *
+ * Same failure rule as the CRM, since there is no reconcile either: no answer,
+ * 5xx, rate limit, refused key or wrong project stop the cursor just before
+ * that event; anything else PostHog refuses is logged, naming the id, for
+ * someone to finish by hand, and passed over.
  */
 
 const BILLING_CONSUMER = 'billing'
 const CRM_CONSUMER = 'crm'
+const ANALYTICS_ERASURE_CONSUMER = 'analytics-erasure'
 const BATCH = 500
 
 interface EventRow {
@@ -51,10 +66,12 @@ interface EventRow {
  *            and no organization was deleted with a live subscription before
  *            that consumer existed (the web app refused it), so the history
  *            before then has nothing for billing to do.
- *   oldest   the CRM. Every signup in the retained backlog becomes a contact —
+ *   oldest   the CRM and analytics erasure. Every signup in the retained backlog becomes a contact —
  *            the reason rows are retained. The row is only created once the
  *            sync is configured, so a deployment that adds the Brevo variables
- *            weeks later still starts from the beginning.
+ *            weeks later still starts from the beginning. For erasure, every
+ *            account deleted before it existed is erased too (a person
+ *            already gone answers `persons_found: 0`).
  */
 async function readCursor(sql: Sql, consumer: string, startAt: 'newest' | 'oldest'): Promise<bigint> {
   const [row] = await sql<{ last_id: string }[]>`SELECT last_id FROM cloud.cursors WHERE consumer = ${consumer}`
@@ -152,6 +169,7 @@ export async function consumeCrmEvents(sql: Sql, crm: Crm): Promise<number> {
   // events of one signup collapse into one call.
   const firstEvent = new Map<string, bigint>()
   const facts = new Map<string, SignupFacts>()
+  const deleted = new Set<string>()
   const touch = (userId: string | undefined, id: bigint) => {
     if (userId && !firstEvent.has(userId)) firstEvent.set(userId, id)
   }
@@ -171,20 +189,31 @@ export async function consumeCrmEvents(sql: Sql, crm: Crm): Promise<number> {
       case 'plan.changed':
         if (event.org) for (const userId of await crm.membersOf(event.org)) touch(userId, id)
         break
+      case 'user.deleted':
+        touch(event.user_id, id)
+        if (event.user_id) deleted.add(event.user_id)
+        break
     }
   }
 
   const users = await crm.loadUsers([...firstEvent.keys()])
-  const counts: Record<Upserted | 'skipped', number> = { created: 0, claimed: 0, updated: 0, skipped: 0 }
+  const counts: Record<Upserted | 'skipped' | 'deleted', number> = { created: 0, claimed: 0, updated: 0, skipped: 0, deleted: 0 }
   let stoppedAt: bigint | undefined
   for (const [userId, eventId] of firstEvent) {
     const user = users.get(userId)
-    if (!user) {
-      // The app deletes no accounts today, so this should not happen.
-      console.warn(`[crm] user ${userId} (event ${eventId}) has no account any more; nothing to sync`)
-      continue
-    }
     try {
+      if (deleted.has(userId)) {
+        // Account deleted: its contact goes, whatever earlier events in the
+        // batch said about it. A user id is never reused, so nothing later
+        // can want the contact back.
+        counts[await crm.deleteContactOrSkip(userId, eventId)]++
+        continue
+      }
+      if (!user) {
+        // Deleted by an event in a later batch, which removes the contact.
+        console.info(`[crm] user ${userId} (event ${eventId}) has no account any more; nothing to sync`)
+        continue
+      }
       counts[await crm.upsertOrSkip(user, { facts: facts.get(userId), eventId })]++
     }
     catch (error) {
@@ -197,8 +226,54 @@ export async function consumeCrmEvents(sql: Sql, crm: Crm): Promise<number> {
 
   const last = stoppedAt === undefined ? BigInt(events.at(-1)!.id) : stoppedAt - 1n
   if (last > from) await advanceCursor(sql, CRM_CONSUMER, last)
-  if (counts.created || counts.claimed || counts.updated || counts.skipped) {
-    console.info(`[crm] contacts: ${counts.created} created, ${counts.claimed} claimed, ${counts.updated} updated, ${counts.skipped} skipped`)
+  if (counts.created || counts.claimed || counts.updated || counts.skipped || counts.deleted) {
+    console.info(`[crm] contacts: ${counts.created} created, ${counts.claimed} claimed, ${counts.updated} updated, ${counts.deleted} deleted, ${counts.skipped} skipped`)
   }
+  return events.length
+}
+
+/**
+ * One pass for PostHog erasure. Answers how many events it read. Every event
+ * moves the cursor unless a failure that may pass stops it.
+ */
+export async function consumeAnalyticsErasureEvents(sql: Sql, erasure: AnalyticsErasure): Promise<number> {
+  if (!erasure.configured || erasure.paused) return 0
+
+  const from = await readCursor(sql, ANALYTICS_ERASURE_CONSUMER, 'oldest')
+  const events = await sql<CrmEventRow[]>`
+    SELECT id::text AS id, type, org, user_id, payload FROM app.hosted_events
+    WHERE id > ${from.toString()}
+    ORDER BY id LIMIT ${BATCH}
+  `
+  if (events.length === 0) return 0
+
+  let last = from
+  let persons = 0
+  let groups = 0
+  for (const event of events) {
+    const id = BigInt(event.id)
+    try {
+      if (event.type === 'user.deleted' && event.user_id) {
+        if (await erasure.deletePerson(event.user_id) === 'deleted') persons++
+      }
+      else if (event.type === 'org.deleted' && event.org) {
+        if (await erasure.stripOrgGroup(event.org) === 'stripped') groups++
+      }
+    }
+    catch (error) {
+      if (!(error instanceof PosthogError)) throw error
+      if (error.kind !== 'permanent') {
+        erasure.pauseFor(error)
+        break
+      }
+      // Refused for good: retrying would hold every later deletion behind it.
+      const what = event.type === 'user.deleted' ? `person for user ${event.user_id}` : `name on organization group ${event.org}`
+      console.error(`[analytics-erasure] could not erase the ${what} (event ${event.id}): ${error.message}. Delete it in PostHog by hand.`)
+    }
+    last = id
+  }
+
+  if (last > from) await advanceCursor(sql, ANALYTICS_ERASURE_CONSUMER, last)
+  if (persons || groups) console.info(`[analytics-erasure] erased ${persons} person(s), ${groups} organization group name(s)`)
   return events.length
 }

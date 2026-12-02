@@ -31,7 +31,8 @@ import type { ConnectionState, InstanceKind } from '#shared/connection'
  * One connection's health, in the terms alerting needs, whatever its kind.
  *
  * Built from a live read — `getInstanceHealth()` for WhatsApp, the bridge's
- * `/state` for Telegram — and never from a stored column.
+ * `/state` for Telegram (`getTelegramHealth()`, no counts) — and never from a
+ * stored column.
  */
 type ConnectionHealth = {
   kind: 'whatsapp' | 'telegram'
@@ -81,7 +82,13 @@ type ConnectionHealth = {
  * `connectionStatus` alone. It is also
  * absent when Evolution cannot be reached, so an Evolution outage is invisible
  * here — which is today's behaviour, and nothing can say more without a stored
- * "was linked" fact.
+ * "was linked" fact. Because it survives a logout, a logout this app made is
+ * told apart by our own `logged_out_at` (#260): set and not live `open` =
+ * unlinked on purpose, `knownUnlinked` like a Telegram logout, so an open
+ * outage closes with no mail and none starts. A logout from the phone never
+ * sets it and still alerts. Never key `knownUnlinked` on `ownerJid` missing:
+ * an unreachable Evolution loses it too, and clearing then would re-alert
+ * when Evolution came back.
  *
  * Telegram: the bridge keeps the account's identity (`me`) on the session row
  * through a dropped connection and through a revocation, and clears it only on
@@ -99,21 +106,26 @@ async function readConnectionHealth(instance: AppInstance, kind: 'whatsapp' | 't
       // of the counts, so it must not cause one to be computed.
       const status = await getInstanceHealth(instance)
       await storeRowChurn(instance, status.rowChurn, Boolean(status.flapping))
+      // Logged out by this app and not linked again yet. `open` overrides a
+      // stamp `noteRelinked` has not cleared yet, so a re-paired account is
+      // watched from its first read.
+      const loggedOut = Boolean(instance.logged_out_at) && status.state !== 'open'
       return {
         kind,
         state: status.state,
         sessionLost: Boolean(status.sessionLost),
         flapping: Boolean(status.flapping),
         stalled: Boolean(status.stalled),
-        paired: Boolean(status.ownerJid),
-        knownUnlinked: false,
+        paired: Boolean(status.ownerJid) && !loggedOut,
+        knownUnlinked: loggedOut,
         revoked: false,
         unreachable: false,
         heldElsewhere: false,
       }
     }
     case 'telegram': {
-      const status = await getTelegramStatus(instance)
+      // Health only, as for WhatsApp: no counts asked for, none computed (#224).
+      const status = await getTelegramHealth(instance)
       const linked = Boolean(status.telegramUserId)
       const unreachable = status.state === 'unknown' && !linked
       return {
@@ -201,6 +213,29 @@ function alertableKind(instance: AppInstance): 'whatsapp' | 'telegram' | undefin
 const GRACE_MS = 10 * 60 * 1000
 
 /**
+ * The grace for a connection whose only fault is `stalled`, before its
+ * organization is mailed.
+ *
+ * Longer, because `stalled` is an inference — sends WhatsApp did not
+ * acknowledge, or a `Connection Closed` from one call — while every other
+ * state is read straight off Evolution. On Nov 19–20 it mailed four
+ * organizations about healthy accounts (#289, #290). The operator is still
+ * mailed at once (`reportLoopToOperator`), so a real stall gets looked at
+ * within minutes; the organization hears only once it has held for two hours
+ * — two of the five false mails came from stalls of 59 and 62 minutes, so an
+ * hour would not have been enough. Any other fault alongside it
+ * (`close`, a lost session, `flapping`, `unknown`) is fact, and keeps the
+ * ordinary grace.
+ */
+const STALLED_GRACE_MS = 2 * 60 * 60 * 1000
+
+/** How long `health` must last before the organization is told. */
+export function graceFor(health: Pick<ConnectionHealth, 'state' | 'sessionLost' | 'flapping' | 'stalled'>): number {
+  const onlyStalled = health.stalled && health.state === 'open' && !health.sessionLost && !health.flapping
+  return onlyStalled ? STALLED_GRACE_MS : GRACE_MS
+}
+
+/**
  * Decide, for one connection, whether anything needs to be said.
  *
  * Idempotent, and safe to call as often as you like — the two date fields on the
@@ -256,8 +291,8 @@ async function evaluate(instance: AppInstance): Promise<void> {
   })
 
   if (!health.paired) {
-    // Unlinked on purpose — a Telegram logout clears the account — while an
-    // outage was open. Nothing is broken any more and nothing is working
+    // Unlinked on purpose — a Telegram logout clears the account, a WhatsApp
+    // logout this app made stamps `logged_out_at` — while an outage was open. Nothing is broken any more and nothing is working
     // either, so neither mail is true; close the outage quietly, or linking
     // again later would send a "connected again" for an outage long over.
     if (health.knownUnlinked && (instance.down_since || instance.alerted_at)) {
@@ -291,7 +326,7 @@ async function evaluate(instance: AppInstance): Promise<void> {
   if (instance.alerted_at) return
 
   const downSince = instance.down_since ? Date.parse(instance.down_since) : Date.now()
-  if (Date.now() - downSince < GRACE_MS) return
+  if (Date.now() - downSince < graceFor(health)) return
 
   const sent = await notifyWatchers(instance, canManage => outageMail(instance, health, canManage))
   if (sent) await updateRow('instances', instance.id, { alerted_at: new Date() })
@@ -510,32 +545,78 @@ function operatorLoopMail(instance: AppInstance): AlertMail {
 }
 
 /**
- * A dead socket under a live `open` (#205): every call that needs the socket
- * fails with `Connection Closed` while `connectionState` and the column both say
- * `open`. Most likely the account's `eventProcessingQueue` is stuck — seen after
- * a Postgres restart failed Evolution's writes mid-event.
+ * A dead socket under a live `open` (#205): `connectionState` and the column
+ * both say `open` while calls that need the socket fail. Most likely the
+ * account's `eventProcessingQueue` is stuck — seen after a Postgres restart
+ * failed Evolution's writes mid-event.
+ *
+ * Worded by what was seen (`socket_dead_by`, #305). `Connection Closed` from
+ * Baileys is direct proof; sends left `PENDING` are an inference that a server
+ * dropping or delaying receipts also produces — Evolution before fork 3.3.0,
+ * and stock 2.3.7 — so that mail says how to tell the two apart before anyone
+ * restarts every account on the server.
  */
 function operatorStalledMail(instance: AppInstance): AlertMail {
+  const kind = instance.socket_dead_by
   return {
-    subject: `WhatsApp connection ${instance.id} is stuck: socket dead, state open`,
+    subject: kind === 'unacked_sends'
+      ? `WhatsApp connection ${instance.id} may be stuck: sends not acknowledged, state open`
+      : `WhatsApp connection ${instance.id} is stuck: socket dead, state open`,
     text: [
       `WhatsApp connection ${instance.id} `
       + `(Evolution instance "${instance.name}", organization ${instance.org || 'unknown'}) `
-      + 'reads open — live and stored — but its sends or group lookups fail with "Connection Closed", '
-      + 'and Evolution has not reopened its socket since. Its session in Evolution is stuck: '
-      + 'nothing is sent or received.',
+      + `reads open — live and stored — but ${operatorStalledEvidence(kind)}, `
+      + 'and Evolution has not reopened its socket since.',
       '',
-      `Last failed socket call: ${instance.socket_dead_seen_at ?? 'just now'}`,
+      `${kind === 'unacked_sends' ? 'Latest unacknowledged send' : 'Last failed socket call'}: `
+      + `${instance.socket_dead_seen_at ?? 'just now'}`,
       '',
-      'Fix: restart the Evolution service. No QR scan is needed; every account on it drops briefly and reconnects. '
-      + 'Reconnect in the app cannot help (the state reads open), and /instance/restart must not be used. '
-      + 'If Postgres was restarted recently, that is the likely cause.',
+      ...operatorStalledFix(kind),
       ...(hostedMode()
         ? ['', 'The people using this connection are told it is on our side and that nothing is needed from them.']
         : []),
       '',
       'See docs/whatsapp.md, "Stuck with the socket dead". You will get one more email when it is working again.',
     ].join('\n'),
+  }
+}
+
+function operatorStalledEvidence(kind: AppInstance['socket_dead_by']): string {
+  switch (kind) {
+    case 'socket_error':
+      return 'a send or group lookup failed with "Connection Closed" (Baileys\' dead-socket error)'
+    case 'unacked_sends':
+      return 'three sends in a row to a person were still PENDING ten minutes on, with no receipt recorded in '
+        + '"MessageUpdate" either — nothing failed outright'
+    case undefined:
+      return 'its sends or group lookups failed with "Connection Closed", or its sends went unacknowledged'
+    default:
+      return assertNever(kind)
+  }
+}
+
+function operatorStalledFix(kind: AppInstance['socket_dead_by']): string[] {
+  const restart = 'restart the Evolution service. No QR scan is needed; every account on it drops briefly and reconnects. '
+    + 'Reconnect in the app cannot help (the state reads open), and /instance/restart must not be used.'
+  switch (kind) {
+    case 'socket_error':
+    case undefined:
+      return [
+        'Its session in Evolution is stuck: nothing is sent or received.',
+        '',
+        `Fix: ${restart} If Postgres was restarted recently, that is the likely cause.`,
+      ]
+    case 'unacked_sends':
+      return [
+        'This is an inference, not a failure: receipts that arrive late or are never stored look the same. '
+        + 'Before restarting, check that the Evolution server is the fork at 3.3.0 or later (older ones and stock 2.3.7 '
+        + 'drop early receipts and never update a sent row\'s status), and look at those sends\' rows in "Message" and '
+        + '"MessageUpdate": a receipt written since means the account works and this clears on its next acknowledged send.',
+        '',
+        `If nothing was acknowledged, ${restart}`,
+      ]
+    default:
+      return assertNever(kind)
   }
 }
 
@@ -621,7 +702,7 @@ function outageMail(instance: AppInstance, health: ConnectionHealth, canManage: 
     }
   }
 
-  const cause = health.kind === 'telegram' ? telegramOutageCause(health, canManage) : whatsappOutageCause(health, canManage)
+  const cause = health.kind === 'telegram' ? telegramOutageCause(health, canManage) : whatsappOutageCause(instance, health, canManage)
 
   return {
     subject: `${label} is disconnected`,
@@ -680,7 +761,27 @@ function evolutionStuckCause(instance: AppInstance, canManage: boolean, diagnosi
     : `${diagnosis} Nothing needs scanning; ${service}, and an admin of your organization has been told as well.`
 }
 
-function whatsappOutageCause(health: ConnectionHealth, canManage: boolean): string {
+/**
+ * A dropped session in `connecting` is Evolution retrying by itself — the fork
+ * (evolution-api-reforged) every few minutes until it lands, stock 2.3.7 on a
+ * socket that hung while connecting. Reconnect answers 409 there
+ * (`reconnectInstance`) and the dashboard offers no button, so the mail must
+ * not send anyone to press one: it says Evolution is on it, and who restarts
+ * the service if it stays down.
+ */
+function whatsappOutageCause(instance: AppInstance, health: ConnectionHealth, canManage: boolean): string {
+  if (health.sessionLost && health.state === 'connecting') {
+    const service = onDeploymentServer(instance)
+      ? 'whoever runs this deployment can restart its Evolution service'
+      : 'the Evolution server this connection uses can be restarted'
+    return canManage
+      ? 'The session dropped. The phone is still linked and Evolution is retrying the connection '
+        + 'by itself, so no QR scan is needed — it comes back once WhatsApp can be reached. If it '
+        + `stays down, ${service}.`
+      : 'The session dropped. The phone is still linked and Evolution is retrying the connection '
+        + 'by itself — no QR scan needed. If it stays down, an admin of your organization can see '
+        + 'to it.'
+  }
   return health.sessionLost
     ? canManage
       ? 'The session dropped. The phone is still linked, so reconnecting should be '
@@ -784,7 +885,11 @@ async function recipientsFor(instance: AppInstance): Promise<AlertRecipient[]> {
       assigned.has(member.userId),
     ))
     .filter(member => Boolean(member.email))
-    .map(member => ({ email: member.email, canManage: member.role === 'admin' }))
+    .map(member => ({
+      email: member.email,
+      // Already filtered to those who reach it, so only the management half is asked.
+      canManage: managesInstance(member, instance, true),
+    }))
 }
 
 /**

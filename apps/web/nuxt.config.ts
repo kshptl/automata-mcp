@@ -132,6 +132,12 @@ export default defineNuxtConfig({
     // role behind it must be SELECT-only — see server/utils/evolution-db.ts and
     // docs/whatsapp.md "Reading and searching messages".
     evolutionDatabaseUrl: '',
+    // What decides whether a WhatsApp connection is looping or stuck when its
+    // Evolution server reports its own `health` (the fork from 3.3.0):
+    // `compare` (default) keeps the app's own signals and logs every
+    // disagreement with Evolution's report; `use` lets the report decide. See
+    // server/utils/evolution-health.ts and ju-li/automata-mcp#306.
+    evolutionHealth: 'compare',
 
     // Private self-hosted iMessage source file. See docs/imessage.md.
     imessageConfigPath: '',
@@ -150,6 +156,11 @@ export default defineNuxtConfig({
     // app URL + /api/webhook/telegram; set it where the bridge cannot reach that
     // (in development, http://host.docker.internal:3000/api/webhook/telegram).
     telegramWebhookUrl: '',
+    // More bridges of this deployment, each with its own database — hosted
+    // only; leave unset for a single bridge. JSON array of
+    // { name, url, adminKey, databaseUrl, newSessions? }; malformed refuses to
+    // start. See server/utils/telegram-bridges.ts.
+    telegramExtraBridges: '',
 
     // IMAP mailboxes: how far back the header sync reaches, per folder, and the
     // largest attachment a tool will fetch. Attachments are fetched from the
@@ -166,6 +177,17 @@ export default defineNuxtConfig({
     microsoftClientId: '',
     microsoftClientSecret: '',
     microsoftTenant: 'common',
+
+    // WhatsApp / Telegram media downloads (download-whatsapp-media,
+    // download-telegram-media): the largest file fetched at all, and the
+    // largest returned inline in the tool result. Between the two, the tool
+    // hands back a short-lived signed URL instead. Never stored. See
+    // server/utils/media.ts.
+    mediaMaxBytes: String(25 * 1024 * 1024),
+    mediaInlineMaxBytes: String(5 * 1024 * 1024),
+    // Seals the signed download URLs. Unset = a random key per process (links
+    // then end with the process); set it for several replicas.
+    mediaUrlSecret: '',
 
     // Per-minute budgets on /mcp, so one runaway agent loop cannot slow the
     // shared backends for everyone: every request per token and per
@@ -211,12 +233,32 @@ export default defineNuxtConfig({
     // and docs/billing.md.
     cloudUrl: '',
     cloudAdminKey: '',
+    // Self-hosted only: where onboarding's "email me about breaking changes and
+    // security advisories" signup is posted — our cloud service's public
+    // endpoint (apps/cloud/src/self-host-updates.ts). The admin's address
+    // leaves this install only when they submit it there. `off` hides the
+    // offer. Ignored on the hosted offering. See server/utils/onboarding.ts.
+    selfHostUpdatesUrl: 'https://billing.getautomata.app/self-host/updates',
+    // Hosted offering only: a promotion banner for organizations on Free, as
+    // `Holiday,YYYY-MM-DD,CODE,details` (end date inclusive, US Eastern). Empty
+    // = no banner. See server/utils/promo.ts.
+    promo: '',
     // Superseded by cloudUrl. Still read so a hosted deployment that upgrades
     // without setting the new variables keeps its plans on (fail closed).
     billing: '',
 
     public: {
       appUrl: '',
+      // Product analytics in the browser, hosted offering only: the plugin
+      // also asks /api/hosted, so a self-hosted deployment never loads it even
+      // with a key set. Cookieless, follows each organization's telemetry
+      // switch. See app/plugins/posthog.client.ts and docs/billing.md.
+      posthogKey: '',
+      // Our reverse proxy in front of PostHog's US ingestion, so ad blockers
+      // that list *.posthog.com leave it alone. The UI host is only for links
+      // PostHog builds (toolbar), never a request the page makes.
+      posthogHost: 'https://r.getautomata.app',
+      posthogUiHost: 'https://us.posthog.com',
     },
   },
 

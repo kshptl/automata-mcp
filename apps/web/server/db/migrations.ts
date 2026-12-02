@@ -840,6 +840,211 @@ export const APP_MIGRATIONS: AppMigration[] = [
     `,
   },
   {
+    name: '0025_message_autovacuum',
+    sql: /* sql */ `
+      -- Evolution's "Message": vacuum often enough that the visibility map
+      -- stays current, so per-account counts stay index-only (#156). At the
+      -- default 20% insert threshold a freshly imported account paid a table
+      -- read for nearly every row it counted. The values production has run
+      -- since #156 (#208).
+      --
+      -- Not our table, so guarded like 0015 and never allowed to fail the
+      -- boot: skipped when it doesn't exist here (Evolution on a separate
+      -- database), when this role doesn't own it (ALTER TABLE ... SET needs
+      -- ownership), or when its lock isn't free within 5 s — an index build
+      -- or a manual VACUUM holds the same SHARE UPDATE EXCLUSIVE lock, and
+      -- appDb() answers 503 to every tenant until migrations finish. A skip
+      -- is a warning in the boot log; docs/whatsapp.md has the statement.
+      --
+      -- The lock itself blocks neither reads nor writes. lock_timeout is put
+      -- back afterwards because every pending migration shares this
+      -- transaction.
+      DO $$
+      DECLARE
+        previous text := current_setting('lock_timeout');
+      BEGIN
+        IF to_regclass('public."Message"') IS NOT NULL
+           AND pg_has_role((SELECT relowner FROM pg_class WHERE oid = to_regclass('public."Message"')), 'USAGE') THEN
+          PERFORM set_config('lock_timeout', '5s', true);
+          ALTER TABLE public."Message" SET (
+            autovacuum_vacuum_insert_scale_factor = 0.01,
+            autovacuum_vacuum_scale_factor = 0.05
+          );
+          PERFORM set_config('lock_timeout', previous, true);
+        ELSE
+          RAISE WARNING '"Message" vacuum settings skipped: table absent or not owned by %', current_user;
+        END IF;
+      EXCEPTION WHEN OTHERS THEN
+        PERFORM set_config('lock_timeout', previous, true);
+        RAISE WARNING '"Message" vacuum settings skipped: %', SQLERRM;
+      END
+      $$;
+    `,
+  },
+  {
+    name: '0026_members_create_connections',
+    sql: /* sql */ `
+      -- Whether a member (not only an admin) may create connections. The
+      -- organization's own switch, admin PATCH /api/org; on by default, for
+      -- existing organizations too. Gates creation only: a member who created
+      -- a connection keeps managing it when this is turned off, until an admin
+      -- unassigns them (managesInstance in org.ts).
+      ALTER TABLE app.organizations
+        ADD COLUMN members_create_connections boolean NOT NULL DEFAULT true;
+    `,
+  },
+  {
+    name: '0027_token_requests_and_invite_assignments',
+    sql: /* sql */ `
+      -- A member asking for a token on a connection they reach but do not
+      -- manage. The request is an ordinary token row so that revoke,
+      -- unassign and member removal already handle it; pending = requested_at
+      -- set and approved_at NULL, and resolveMcpAuth refuses it. Its token_hash
+      -- is the hash of a secret nobody was shown: the holder gets a usable one
+      -- by rotating after approval (secret_issued says whether they have).
+      -- requested_expiry = the preset asked for; expires_at is written only at
+      -- approval, so the clock starts when the token can work.
+      ALTER TABLE app.mcp_tokens
+        ADD COLUMN requested_at timestamptz,
+        ADD COLUMN approved_at timestamptz,
+        ADD COLUMN approved_by text REFERENCES app.users(id) ON DELETE SET NULL,
+        ADD COLUMN requested_expiry text
+          CHECK (requested_expiry IS NULL OR requested_expiry IN ('30d', '90d', '1y', 'never')),
+        ADD COLUMN secret_issued boolean NOT NULL DEFAULT true;
+
+      -- At most one open request per member per connection.
+      CREATE UNIQUE INDEX mcp_tokens_one_pending_request
+        ON app.mcp_tokens (instance, assigned_to)
+        WHERE requested_at IS NOT NULL AND approved_at IS NULL AND NOT revoked;
+
+      -- Connections an admin gave someone before they accepted the invitation.
+      -- Turned into instance_assignments by acceptInviteInto; both sides
+      -- cascade, and acceptance re-checks the connection's org, so nothing
+      -- outside the inviting organization is ever assigned.
+      CREATE TABLE app.invitation_instances (
+        invitation text NOT NULL REFERENCES app.invitations(id) ON DELETE CASCADE,
+        instance text NOT NULL REFERENCES app.instances(id) ON DELETE CASCADE,
+        created timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (invitation, instance)
+      );
+      CREATE INDEX invitation_instances_instance ON app.invitation_instances (instance);
+    `,
+  },
+  {
+    name: '0028_imap_security_none',
+    sql: /* sql */ `
+      -- A mailbox may be reached with no encryption at all ('none'): IMAP on
+      -- a plain socket, STARTTLS never attempted, password sent in clear. The
+      -- owner's explicit choice on the form; 'starttls' still must upgrade.
+      ALTER TABLE app.instances DROP CONSTRAINT instances_imap_security_check;
+      ALTER TABLE app.instances ADD CONSTRAINT instances_imap_security_check
+        CHECK (imap_security IN ('', 'tls', 'starttls', 'none'));
+    `,
+  },
+  {
+    name: '0029_onboarding',
+    sql: /* sql */ `
+      -- The user the first-run setup (pages/welcome.vue) is for: the admin
+      -- whose signup created this organization. Set by createOrganizationFor,
+      -- cleared when they finish or skip it. Existing organizations stay NULL,
+      -- so nobody who already has an account is walked through it. On the
+      -- organization, not the user: accepting an invitation moves the user to
+      -- an organization that never named them, which ends it by itself.
+      ALTER TABLE app.organizations
+        ADD COLUMN onboarding_for text REFERENCES app.users(id) ON DELETE SET NULL;
+    `,
+  },
+  {
+    name: '0030_instance_socket_dead_by',
+    sql: /* sql */ `
+      -- What found the socket dead, beside socket_dead_seen_at (#305):
+      -- 'socket_error' = a send or group lookup Evolution answered with
+      -- Baileys' dead-socket error ("Connection Closed"); 'unacked_sends' =
+      -- sends WhatsApp never acknowledged (send-ack.ts), an inference that a
+      -- server dropping receipts also produces. Decides the operator mail's
+      -- wording only, never whether the account is stalled. Written and
+      -- cleared with socket_dead_seen_at by socket-evidence.ts. NULL for rows
+      -- recorded before this column: the kind is not known.
+      ALTER TABLE app.instances
+        ADD COLUMN socket_dead_by text CHECK (socket_dead_by IN ('socket_error', 'unacked_sends'));
+    `,
+  },
+  {
+    name: '0031_imap_auth_retry',
+    sql: /* sql */ `
+      -- A refused login stopped the scheduled sync for good at the first
+      -- refusal, even for credentials that had logged in thousands of times:
+      -- Zoho answered one run with AUTHENTICATIONFAILED between two that
+      -- worked, and that mailbox never synced again. Credentials that have
+      -- logged in before now get a few spaced retries (imap-sync.ts).
+      --
+      -- auth_failures: consecutive refused logins. auth_retry_at: while
+      -- auth_failed, when the scheduled sync may try once more (NULL = not
+      -- until the credentials change or Sync now is pressed). login_ok_at:
+      -- when these credentials last logged in; NULL = never, and a refusal
+      -- then stops at once as before.
+      ALTER TABLE app.mail_sync_state
+        ADD COLUMN auth_failures integer NOT NULL DEFAULT 0,
+        ADD COLUMN auth_retry_at timestamptz,
+        ADD COLUMN login_ok_at   timestamptz;
+      UPDATE app.mail_sync_state SET login_ok_at = last_success_at;
+      -- Mailboxes the old rule stopped after a password that had worked get
+      -- the retries they would have had, starting at the next sweep.
+      UPDATE app.mail_sync_state SET auth_failures = 1, auth_retry_at = now()
+        WHERE auth_failed AND last_success_at IS NOT NULL;
+    `,
+  },
+  {
+    name: '0032_instance_logged_out_at',
+    sql: /* sql */ `
+      -- WhatsApp only: when this app logged the account out — Log out on the
+      -- dashboard, or Import full history, which logs out so the next scan
+      -- imports (#260). Evolution keeps ownerJid through a logout, so without
+      -- a fact of our own a deliberate logout read as an outage and mailed
+      -- everyone after the grace period. Set by logoutInstance() once
+      -- Evolution accepted the call; cleared by the first read that sees the
+      -- account live 'open' again. A logout from the phone (401
+      -- device_removed) never sets it and still alerts.
+      ALTER TABLE app.instances ADD COLUMN logged_out_at timestamptz;
+    `,
+  },
+  {
+    name: '0033_hosted_events_personal_data',
+    sql: /* sql */ `
+      -- Account deletion strips personal data from the account's earlier
+      -- outbox rows (#322, scrubPersonalData in hosted-events.ts): signup and
+      -- email-change payloads by user, org.created by organization. The table
+      -- is never pruned and grows by a usage rollup per organization per
+      -- minute, so without these the scrub is a scan of all of it inside the
+      -- deletion's locks. Partial: only the three types the scrub touches, a
+      -- handful of rows per account. Predicates must stay implied by the
+      -- scrub's WHERE (types written as literals there, never binds).
+      --
+      -- IF NOT EXISTS so an operator can build them first with CREATE INDEX
+      -- CONCURRENTLY (same names, same definitions) and skip the write lock
+      -- this build holds on a large table. IF NOT EXISTS matches by name only,
+      -- so an invalid index left by a failed concurrent build is dropped first
+      -- and rebuilt here rather than kept unusable.
+      DO $$
+      DECLARE idx text;
+      BEGIN
+        FOR idx IN
+          SELECT c.relname FROM pg_index i
+          JOIN pg_class c ON c.oid = i.indexrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'app' AND NOT i.indisvalid
+            AND c.relname IN ('hosted_events_user_personal_idx', 'hosted_events_org_created_idx')
+        LOOP
+          EXECUTE format('DROP INDEX app.%I', idx);
+        END LOOP;
+      END $$;
+      CREATE INDEX IF NOT EXISTS hosted_events_user_personal_idx ON app.hosted_events (user_id)
+        WHERE type IN ('user.signed_up', 'user.email_changed');
+      CREATE INDEX IF NOT EXISTS hosted_events_org_created_idx ON app.hosted_events (org)
+        WHERE type = 'org.created';
+    `,
+  },
+  {
     name: '0025_imap_microsoft_oauth',
     sql: /* sql */ `
       -- IMAP connections signed in with Microsoft (Outlook.com, Microsoft 365)

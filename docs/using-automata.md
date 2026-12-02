@@ -27,10 +27,30 @@
    [Email (IMAP) connections](imap.md)).
 4. On the connection's dashboard, press **New token**: a name, an
    expiry (30 days, 90 days — the default — 1 year, or never) and a scope.
-5. Add it to Claude. The **How to connect** dialog has the steps for Claude.ai
-   (Settings → Customize → Connectors → Add → Add custom connector), Claude Code
-   (`claude mcp add --transport http <name> <url>`), clients that send an
-   `Authorization: Bearer` header, and the MCP Inspector.
+5. Add it to your AI assistant. The dialog shown when a token is created, and
+   the **How to connect** dialog, have a tab per assistant: **Claude** (Claude.ai
+   and Desktop: Settings → Customize → Connectors → Add → Add custom connector,
+   the connection's `/mcp/<connection id>` URL, No sign-in, and an
+   `Authorization: Bearer <token>` request header, or the token URL where
+   Request headers isn't offered yet; Claude Code: `claude mcp add --transport
+   http <name> <app-url>/mcp/<connection id> --header "Authorization: Bearer
+   <token>"`), **Grok Bot** and
+   **Meta Muse** (asked in a chat; the token goes into their secure key prompt,
+   sent as `Authorization: Bearer`), **ChatGPT** (Plugins → Add custom MCP
+   server, the token URL, No authentication), and **Other** (`Authorization:
+   Bearer` header first, then the token URL, the MCP Inspector). The browser remembers
+   the last tab picked, so the next token opens on it.
+   The header URL carries the connection id because Claude refuses to add a
+   second connector with a URL it already has — with one shared `/mcp`, only one
+   Automata connection fit in a Claude account. The token must be bound to the
+   connection the URL names, else 401. Plain `/mcp` still works for connectors
+   set up before; the token alone decides the connection there.
+   The header is the recommended form: the token URL (`/mcp/<token>`) ends up
+   in the assistant's settings, history and logs, so it is the fallback for
+   assistants that cannot send a header — ChatGPT, and Claude.ai organizations
+   that don't have the **Request headers** section yet (it is a beta). In a
+   Claude Team or Enterprise organization, the header's token is shared by
+   every member, so all of them act as the member the token was issued to.
    **Cursor** (hosted server only): install the Automata plugin from
    [cursor.directory](https://cursor.directory), or add this repository's
    `mcp.json` entry to your own. It sends the token from the `AUTOMATA_TOKEN`
@@ -51,10 +71,22 @@ invitation, and an account belongs to exactly one organization.
 - **Admins** manage the organization (**Organization** page): invite people, change
   roles, remove members, create and delete connections, assign them, and mint
   or edit tokens for anyone who can reach the connection.
-- **Members** use the connections assigned to them. They see only their own
-  tokens there, and may revoke a token or rotate its secret but never widen its
-  scope. Reconnecting, re-pairing and deleting are management, so a member is
-  told what is wrong and that an admin can fix it.
+- **Members** use the connections assigned to them, and may create connections
+  of their own — unless an admin turns off **Members can add connections** on
+  the **Organization** page (on by default; turning it off stops only new ones). A member who creates a connection manages it like an admin
+  would — pairs and deletes it, shares it with colleagues (**Who can use this**),
+  and mints or edits tokens on it for them — for as long as they keep access to
+  it; an admin can take it away from them. On connections someone else created,
+  a member sees only their own tokens, and may revoke a token or rotate its
+  secret but never widen its scope. To get a token there, a member presses
+  **Request token** and proposes a name, expiry and scope. Whoever manages the
+  connection is emailed (its creator, or every admin if the creator no longer
+  manages it; needs SMTP). They see the request on the token list, can change
+  anything, and then **Approve** or **Decline** it. Approving reveals nothing: the
+  member collects the secret afterwards with **Get token** on the same row. A
+  pending request never authenticates. Reconnecting, re-pairing and deleting are
+  management, so a member is told what is wrong and who can fix it.
+- Every connection counts against the organization's limits, whoever created it.
 
 An invitation names an email address and can be accepted only by an account
 with that address, so a forwarded link is useless to anyone else. The link is
@@ -62,7 +94,11 @@ shown once when it is created and can also be emailed (see [Connection alerts](a
 for SMTP). Accepting moves you out of your current organization, which is
 refused while that organization still owns connections or while you are its
 only admin with other members left. With email verification on, an invited
-signup must be confirmed in the same browser it was started in.
+signup must be confirmed in the same browser it was started in. An admin can
+give connections to someone before they accept: pending member invitations are
+listed in a connection's **Who can use this**, and ticking one assigns the
+connection the moment the invitation is accepted. Re-sending the invitation keeps
+those assignments.
 
 **Forgot your password?** **Forgot password?** on the sign-in page mails a link
 and a code, valid for 30 minutes (needs SMTP). An admin can send the same mail to
@@ -89,11 +125,15 @@ comes back.
 | `read-messages` | WhatsApp | read | One chat, newest first, 1–200 per page (default 50), optional `since` / `until`; reports `hasMore`, `nextPage`, `covered` and `totalMatching`; `recentHistoryOnly: true` when the account's import was partial |
 | `search-messages` | WhatsApp | read | Messages containing every word of `query`, across chats in scope or one `jid`; optional date range and `fromMe`; up to 100 matches (default 20); `recentHistoryOnly: true` when the account's import was partial |
 | `send-text-message` | WhatsApp | **write** | Send text to a chat's full `jid` exactly as `list-chats` / `read-messages` return it (including `…@lid` chats), or to a phone number in international format for someone with no chat yet; bare LID digits are refused; a refusal (e.g. a number not on WhatsApp) comes back with WhatsApp's reason |
+| `send-whatsapp-image` | WhatsApp | **write** | Send one JPEG or PNG (≤ 5 MB) with an optional caption, to the same recipients as `send-text-message`; the image is `imageUrl` (a public link Automata downloads — never handed to Evolution) or `imageBase64` (≤ ~1.5 MB, the request cap) |
+| `download-whatsapp-media` | WhatsApp | read, **opt-in** | The file a message carries — photo, video, voice note, audio, document, sticker — by `jid` and message `id` from `read-messages` (which marks such messages `hasMedia`, with `mediaType`, `mimetype`, `fileName`, `fileSize`). Up to 5 MiB inline (images as images, other files embedded), up to 25 MiB as a 10-minute download link that only the same token can follow; never included in "All actions", ticked separately |
 | `get-telegram-status` | Telegram | read | Whether the account is linked and online, who it is signed in as, and how far sync has got |
 | `list-telegram-chats` | Telegram | read | Synced chats in scope — private, groups, supergroups, channels — most recently active first, with the `chatId` other tools take; 1–200 per page (default 100) |
 | `read-telegram-messages` | Telegram | read | One chat, newest first, with the same paging envelope as `read-messages`; optional forum `topicId`; says when older history was never synced |
 | `search-telegram-messages` | Telegram | read | Messages containing every word of `query` (text and captions), across chats in scope or one `chatId` |
 | `send-telegram-message` | Telegram | **write** | Send plain text (≤ 4096 chars) to exactly one of `chatId` or `username` — an @username, a t.me link or a phone number |
+| `send-telegram-image` | Telegram | **write** | Send one JPEG or PNG (≤ 5 MB) as a photo with an optional caption (≤ 1024 chars), addressed like `send-telegram-message`; image as `imageUrl` or `imageBase64`, as for `send-whatsapp-image`. Needs a bridge from this release or later |
+| `download-telegram-media` | Telegram | read, **opt-in** | The file a message carries — photo, video, video note, voice, audio, sticker, document — by `chatId` and message `id` from `read-telegram-messages` (messages with a file carry `media`); same delivery as `download-whatsapp-media`: up to 5 MiB inline, up to 25 MiB as a 10-minute link only the same token can follow; ticked separately |
 | `get-mailbox-status` | Email | read | Which mailbox, whether its sync works, when it last ran, and which folders are still backfilling |
 | `list-mail-folders` | Email | read | Folders in scope with synced and unread counts; skipped folders (All Mail, Junk, Trash) marked `synced: false` |
 | `list-emails` | Email | read | Headers newest first from one folder or all in scope, 1–100 per page (default 25); filters for date, unread, flagged, attachments |
@@ -116,12 +156,19 @@ Limits and options worth knowing:
   two characters, as does the `text` of `search-emails`. Both message searches
   return up to 100 matches (default 20), and take at most 10 words of at most
   100 characters each (500 characters in all).
+- `search-telegram-messages` matches whole words, or the start of a word for
+  search words of 4+ letters ("invoic" finds "invoices"), never the middle of
+  one. Chinese, Japanese, Korean and Thai match anywhere in the text, with at
+  least 2 characters in a row; a single such character on its own is refused.
+  The same rules apply to the Telegram Messages table's search box.
 - `run-query` holds at most 8 MiB of results; a larger answer is refused (413)
   rather than cut, so select narrower columns or fewer rows.
 - `read-telegram-messages` leaves deleted and service messages (joins, pins,
   title changes) out unless called with `includeDeleted: true` or
   `includeService: true`, and counts what it left out as `deletedExcluded` and
-  `serviceMessagesExcluded`. A group later upgraded to a supergroup names the
+  `serviceMessagesExcluded`. Its counts stop at 5,000 messages: past that,
+  `totalMatching` is a lower bound marked `totalAtLeast` (and the excluded
+  counts `excludedAtLeast`). A group later upgraded to a supergroup names the
   new chat in `migratedTo`.
 - `read-email` fetches at most 2 MiB of a body from the mail server; anything
   past that is cut before `maxChars` applies.
@@ -142,7 +189,9 @@ the connection's dashboard. Which axes appear depends on the kind:
   connection's own kind. Enforced by refusing to register the others for that
   request, so a tool outside scope is not merely hidden from the tool list:
   calling it fails. A new Postgres or Email token starts read-only — the read
-  tools ticked, `run-statement` or `create-email-draft` not.
+  tools ticked, `run-statement` or `create-email-draft` not. **Media downloads**
+  (`download-whatsapp-media`, `download-telegram-media`) are opt-in: never included in "All actions", so no token
+  gains them on an upgrade; tick them under *Opt-in actions* in either mode.
 - **Chats** (WhatsApp and Telegram) — all conversations, or an allowlist. `list-chats` returns
   only allowed conversations; `read-messages` and `send-text-message` refuse
   anything else, naming the chat so the assistant can explain why.
@@ -198,7 +247,8 @@ isn't asked to add it, so it can't forget it or change the wording. The tool's
 response names the appended text in `disclaimerAppended`. On Telegram the
 disclaimer counts toward the 4096-character limit, and a message that goes over
 it is refused with the number of characters to cut. The disclaimer is per
-token, and admins can edit or remove it in the token's Edit dialog. A token that
+token, and whoever manages the connection can edit or remove it in the token's
+Edit dialog. A token that
 can't send stores none.
 
 The token is shown exactly once — only its SHA-256 hash is stored. Lost tokens
@@ -211,8 +261,8 @@ starts, for example `claude-ai 0.1.0 · Cursor 1.7`. Click the line for each
 client's version, protocol version, user agent, when it was first seen, its last
 session and how many sessions it has started. "Last session" is when a client
 last connected; **Last used** is still the last tool call. The newest 20 clients
-are kept per token. A member sees this for their own tokens, an admin for all of
-them.
+are kept per token. A member sees this for their own tokens; whoever manages the
+connection (an admin, or the member who created it) for all of them.
 
 A client whose name first appears more than a day after the token's first client
 gets a **New client** label for two weeks. If you don't recognise it, issue the
@@ -242,8 +292,9 @@ written by the model, and not the prompt.
 When an organization's telemetry is on, each tool call is stored for **30
 days** with the tool's name, whether it worked, the reason (clipped to 300
 characters, or none if Claude gave none) and the client's user agent. Click a token's **Last
-used** date to see them, newest first. A member sees the calls of their own
-tokens, an admin those of every token in the organization.
+used** date to see them, newest first. Only admins can see them, for every
+token in the organization; members, including the token's holder and whoever
+created the connection, see the date only.
 
 - **Who decides.** An admin turns telemetry on or off under **Organization**. It is off
   by default. On the hosted service's Free plan it is always on and can't be
@@ -255,3 +306,8 @@ tokens, an admin those of every token in the organization.
   for access, limits or billing.
 - **Turning it off** stops collection. What was already stored is deleted
   when its 30 days are up.
+- **On the hosted service**, while telemetry is on, the day of each member's
+  last connector call (and the organization's) is shared with our customer
+  CRM, so we can tell when an account has gone quiet. Only the date — no
+  tools, reasons or counts. Turning telemetry off stops this and removes the
+  dates already shared, within a day.

@@ -1,5 +1,5 @@
 import { type BridgeConfig, loadConfig } from './config.ts'
-import { BRIDGE_SCHEMA, connect, ensureBridgeSchema, grantReader, migrate } from './db.ts'
+import { BRIDGE_SCHEMA, connect, ensureBridgeSchema, grantReader, migrate, searchIndexState } from './db.ts'
 import { createBridgeServer } from './http.ts'
 import { describeError } from './http-error.ts'
 import { SessionManager } from './sessions.ts'
@@ -36,6 +36,22 @@ catch (error) {
 
 const applied = await migrate(sql)
 if (applied.length > 0) console.info(`[db] applied ${applied.join(', ')} in schema ${BRIDGE_SCHEMA}`)
+
+// Every boot until it is fixed: message search stays on the older trigram index
+// meanwhile, which works but costs this database far more.
+const searchIndex = await searchIndexState(sql)
+if (searchIndex === 'missing') {
+  console.warn(
+    '[db] messages_text_fts does not exist: migration 0010 does not build it on a large messages table. '
+    + 'Build it by hand with CREATE INDEX CONCURRENTLY — see docs/telegram.md "Search index".',
+  )
+}
+else if (searchIndex === 'invalid') {
+  console.warn(
+    '[db] messages_text_fts is invalid (a CONCURRENTLY build failed or is still running). If no build is running, '
+    + 'drop it with DROP INDEX CONCURRENTLY and build it again — see docs/telegram.md "Search index".',
+  )
+}
 
 if (config.readerRole && !(await grantReader(sql, config.readerRole))) {
   console.warn(

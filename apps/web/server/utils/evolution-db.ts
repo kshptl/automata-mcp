@@ -120,6 +120,25 @@ function messageDbUrlFor(instance: AppInstance): { url: string, guard: boolean }
  * account is a sequential scan. A slow query has to surface as an error the
  * caller can report, not as an MCP call that never returns.
  */
+/** Background jobs that each read on their own one-connection pool, beside the readers' shared one. */
+export const BACKGROUND_POOLS = ['counts', 'lids', 'names'] as const
+
+/**
+ * Run a background job's statement on its own one-connection pool, under the
+ * background timeout, so it never takes one of the readers' slots. Leased: a
+ * statement that runs for most of a minute must not look idle to the sweep.
+ */
+async function onBackgroundPool<R>(
+  instance: AppInstance,
+  pool: typeof BACKGROUND_POOLS[number],
+  statement: (sql: Sql) => Promise<R>,
+): Promise<R> {
+  const resolved = resolveMessageDb(instance)
+  return await withKeyedPool(`${poolKeyFor(instance, resolved)}:${pool}`, resolved.url, {
+    guard: resolved.guard, max: 1, statementTimeoutMs: BACKGROUND_COUNT_TIMEOUT_MS, readOnly: true, jit: false,
+  }, statement)
+}
+
 async function evolutionDbFor(instance: AppInstance): Promise<SharedPool> {
   const resolved = resolveMessageDb(instance)
   const sql = await messagePool(instance, resolved)
@@ -150,9 +169,9 @@ function messagePool(instance: AppInstance, resolved: { url: string, guard: bool
 }
 
 /**
- * The pool for the two status reads — `readInstanceRecord` and
- * `readInstanceRowWrittenAt`, primary-key lookups the dashboard, MCP status and
- * the alert sweep depend on.
+ * The pool for the status reads — `readInstanceRecord`,
+ * `readInstanceRowWrittenAt` and `readInstanceDisconnectionReason`, primary-key
+ * lookups the dashboard, MCP status and the alert sweep depend on.
  *
  * Separate from `evolutionDbFor` on our own server so that no amount of message
  * reading or searching by any account can queue an outage check behind it
@@ -311,6 +330,35 @@ export async function readInstanceRowWrittenAt(instance: AppInstance): Promise<s
 }
 
 /**
+ * The status code of the last close Evolution recorded on this account's
+ * `"Instance"` row (`"disconnectionReasonCode"`) — or `undefined` when there is
+ * no row or the column is NULL.
+ *
+ * Stock 2.3.7 writes it only on a close it will not retry (401, 403, 402, 406);
+ * the fork (evolution-api-reforged) also writes it, with `connecting`, on every
+ * close it retries — the one record of a dropped session there, since its
+ * column no longer stays `open` over a dead socket. `sessionLost` in
+ * instances.ts reads it (`recordedRetryableClose`).
+ *
+ * A separate statement for the same reason as `readInstanceRowWrittenAt`: the
+ * least-privilege grant is column by column, and a role granted before this
+ * column was read must lose only this signal, not the whole status row.
+ *
+ * Raw driver errors, for the same reason as `readInstanceRecord`.
+ */
+export async function readInstanceDisconnectionReason(instance: AppInstance): Promise<number | undefined> {
+  const sql = await evolutionStatusDbFor(instance)
+  const instanceId = await resolveEvolutionInstanceId(instance)
+
+  const [row] = await sql<Array<{ disconnectionReasonCode: number | null }>>`
+    SELECT "disconnectionReasonCode"
+    FROM "Instance"
+    WHERE id = ${instanceId}
+  `
+  return row?.disconnectionReasonCode ?? undefined
+}
+
+/**
  * This account's `"Instance"` row, by primary key — or `undefined` when there is
  * no such row.
  *
@@ -373,23 +421,42 @@ export async function readInstanceRecord(instance: AppInstance): Promise<Evoluti
  * `@@index([instanceId])`, so this reads one account's rows and nobody else's.
  * Still ~100 ms on an 840k-message account, which is why the caller caches it.
  *
+ * `background` is for a count off the request path (`cachedSqlCounts`, #244):
+ * an account with millions of messages, whose index read from disk can outlast
+ * the 10 s every other read gets. It runs on a pool of its own — one connection,
+ * `BACKGROUND_COUNT_TIMEOUT_MS` — so a cold count neither times out nor holds one
+ * of the three slots readers and searches share for a minute.
+ *
  * Raw driver errors, for the same reason as `readInstanceRecord`.
  */
-export async function countInstanceRows(instance: AppInstance): Promise<{ messages: number, chats: number, contacts: number }> {
-  const { query } = await evolutionDbFor(instance)
+export async function countInstanceRows(
+  instance: AppInstance,
+  options: { background?: boolean } = {},
+): Promise<{ messages: number, chats: number, contacts: number }> {
   const instanceId = await resolveEvolutionInstanceId(instance)
-
-  const [row] = await query(sql => sql<Array<{ messages: number, chats: number, contacts: number }>>`
+  const statement = (sql: Sql) => sql<Array<{ messages: number, chats: number, contacts: number }>>`
     SELECT (SELECT count(*) FROM "Message" WHERE "instanceId" = ${instanceId})::int AS messages,
            (SELECT count(*) FROM "Chat"    WHERE "instanceId" = ${instanceId})::int AS chats,
            (SELECT count(*) FROM "Contact" WHERE "instanceId" = ${instanceId})::int AS contacts
-  `)
+  `
+
+  const [row] = options.background
+    ? await onBackgroundPool(instance, 'counts', statement)
+    : await (await evolutionDbFor(instance)).query(statement)
   return {
     messages: Number(row?.messages ?? 0),
     chats: Number(row?.chats ?? 0),
     contacts: Number(row?.contacts ?? 0),
   }
 }
+
+/**
+ * The statement timeout of a background count. The coldest count measured in
+ * production (#244: ~2M index entries, plus `"Chat"`/`"Contact"` heap pages)
+ * took just under 10 s; this leaves room for a slower disk without letting a
+ * count run unbounded.
+ */
+export const BACKGROUND_COUNT_TIMEOUT_MS = 60_000
 
 /**
  * Whether this account has any stored message — the unpaired reaper's question
@@ -406,6 +473,183 @@ export async function hasInstanceMessages(instance: AppInstance): Promise<boolea
     SELECT EXISTS (SELECT 1 FROM "Message" WHERE "instanceId" = ${instanceId}) AS found
   `)
   return row?.found === true
+}
+
+/** How far back `readLastInbound` looks. Past it, "none since" is the answer. */
+export const LAST_INBOUND_WINDOW_MS = 7 * 24 * 60 * 60_000
+
+/**
+ * A row stamped further ahead of now than this is not counted. One message with
+ * a clock far in the future would otherwise stand as "last received" until that
+ * date, hiding every silence after it.
+ */
+const LAST_INBOUND_FUTURE_SLACK_S = 10 * 60
+
+/** What `readLastInbound` found, inside the window it looked at. */
+export interface LastInbound {
+  /** WhatsApp's own timestamp of the newest live inbound message, ISO 8601. Absent: none since `since`. */
+  at?: string
+  /** Start of the window looked at, ISO 8601. */
+  since: string
+}
+
+/**
+ * When this account last received a message (#240): the newest row with
+ * `fromMe = false`, control records left out (`notControl`, the chat listing's
+ * rule) and `status@broadcast` left out (a contact's status post is not a
+ * message to the account), by `"messageTimestamp"`.
+ *
+ * **WhatsApp's timestamp, never insert time.** After a stuck session recovers,
+ * Evolution stores a backlog of messages hours old (#238). Ordering by when the
+ * row was written would read that backlog as live traffic; their own
+ * timestamps leave it in the past, where it belongs.
+ *
+ * **The one read for "is this account still receiving".** The dashboard and
+ * `get-connection-status` show it; an inbound-silence health signal (#238) must
+ * read this too, so the time a user sees and the time an alert judges cannot
+ * drift.
+ *
+ * Bounded so it stays an index probe: it needs `message_instance_ts_idx`
+ * (`("instanceId", "messageTimestamp")`, docs/whatsapp.md), walks it newest
+ * first and stops at the first match. Without that index the same question is a
+ * read of every row the account holds, on every status poll — so it answers
+ * `undefined` (unknown) instead, and the missing index is logged once. An
+ * account whose newest rows are all its own sends walks back until it finds
+ * one, so the walk is capped at `LAST_INBOUND_WINDOW_MS`; finding nothing there
+ * answers `{ since }`, which says "none in this window", not "unknown".
+ *
+ * Raw driver errors, for the same reason as `readInstanceRecord`.
+ */
+export async function readLastInbound(instance: AppInstance): Promise<LastInbound | undefined> {
+  const { query } = await evolutionDbFor(instance)
+  const [instanceId, indexed] = await Promise.all([
+    resolveEvolutionInstanceId(instance),
+    messageIndexPresent(instance, query, INSTANCE_TS_INDEX),
+  ])
+  if (!indexed) return undefined
+
+  const now = Date.now()
+  const since = Math.floor((now - LAST_INBOUND_WINDOW_MS) / 1000)
+  const until = Math.floor(now / 1000) + LAST_INBOUND_FUTURE_SLACK_S
+
+  const [row] = await query(sql => sql<Array<{ ts: number }>>`
+    SELECT m."messageTimestamp" AS ts
+    FROM "Message" m
+    WHERE m."instanceId" = ${instanceId}
+      AND m."messageTimestamp" >= ${since}
+      AND m."messageTimestamp" <= ${until}
+      AND m.key->>'fromMe' = 'false'
+      AND m.key->>'remoteJid' <> 'status@broadcast'
+      AND ${notControl(sql)}
+    ORDER BY m."messageTimestamp" DESC
+    LIMIT 1
+  `)
+
+  const ts = Number(row?.ts)
+  return {
+    ...(Number.isFinite(ts) && ts > 0 && { at: new Date(ts * 1000).toISOString() }),
+    since: new Date(since * 1000).toISOString(),
+  }
+}
+
+/** One message this app sent, as `/message/sendText` answered it. */
+export interface SentMessageRef {
+  /** `key.id` of the stored row. */
+  id: string
+  /** `key.remoteJid` of the stored row — the chat Evolution stored it under. */
+  remoteJid: string
+  /** `messageTimestamp` Evolution answered, unix seconds. */
+  timestamp: number
+}
+
+/**
+ * How far before the answered `messageTimestamp` the lookup still looks. The
+ * row carries the value Evolution answered with, so this only covers a clock
+ * read twice; it keeps the probe a short index range.
+ */
+const SENT_LOOKUP_SLACK_S = 5 * 60
+
+/**
+ * Receipt statuses in `"MessageUpdate"`, best first. The first one a sent
+ * message has is what `readSentMessageStatus` reports for a row whose own
+ * status still reads `PENDING`.
+ */
+export const RECEIPT_RANK = ['PLAYED', 'READ', 'DELIVERY_ACK', 'SERVER_ACK'] as const
+
+const RECEIPT_DENIED_LOG_QUIET_MS = 5 * 60_000
+let receiptDeniedLoggedAt = 0
+
+/**
+ * The acknowledgement state of a message this app sent — `PENDING` until
+ * WhatsApp's server ack is processed, then `SERVER_ACK`, `DELIVERY_ACK`, … — or
+ * `undefined` when no row matches or the answer cannot be known (#239).
+ *
+ * **`"Message".status` alone is not the answer.** Evolution writes every
+ * receipt as a `"MessageUpdate"` row, but does not reliably move the message's
+ * own `status` with it: production, Nov 19, 9 of 16 sends whose `"Message"`
+ * row still read `PENDING` had `SERVER_ACK`/`DELIVERY_ACK`/`READ` updates —
+ * some read by the recipient — and each pair of them raised a false "stuck"
+ * alert on a healthy account. So a row that reads `PENDING` is looked up in
+ * `"MessageUpdate"` (indexed on `"messageId"`) and the best receipt there wins.
+ * Only a row pending in both places is reported `PENDING`.
+ *
+ * A role that cannot read `"MessageUpdate"` (42501, older grant recipe) makes
+ * a pending row **unknown**, never a miss: reporting the bare `"Message"`
+ * status there is the false alarm this fixes. Logged at most every 5 minutes.
+ *
+ * Bounded like `readLastInbound`: needs `message_instance_ts_idx`, walks one
+ * account's rows from the send's timestamp on, and answers `undefined` without
+ * it rather than reading every row the account holds after every send.
+ * `remoteJid` and `fromMe` narrow the range further (and match the fork's
+ * unique index when the planner prefers it).
+ *
+ * Raw driver errors otherwise, for the same reason as `readInstanceRecord`.
+ */
+export async function readSentMessageStatus(
+  instance: AppInstance,
+  sent: SentMessageRef,
+): Promise<string | undefined> {
+  const { query } = await evolutionDbFor(instance)
+  const [instanceId, indexed] = await Promise.all([
+    resolveEvolutionInstanceId(instance),
+    messageIndexPresent(instance, query, INSTANCE_TS_INDEX),
+  ])
+  if (!indexed) return undefined
+
+  const [row] = await query(sql => sql<Array<{ id: string, status: string | null }>>`
+    SELECT m.id, m.status
+    FROM "Message" m
+    WHERE m."instanceId" = ${instanceId}
+      AND m."messageTimestamp" >= ${sent.timestamp - SENT_LOOKUP_SLACK_S}
+      AND m.key->>'remoteJid' = ${sent.remoteJid}
+      AND m.key->>'id' = ${sent.id}
+      AND (m.key->>'fromMe')::boolean = true
+    LIMIT 1
+  `)
+  if (!row) return undefined
+  if (row.status !== 'PENDING') return row.status ?? undefined
+
+  let receipts: Array<{ status: string | null }>
+  try {
+    receipts = await query(sql => sql<Array<{ status: string | null }>>`
+      SELECT DISTINCT u.status
+      FROM "MessageUpdate" u
+      WHERE u."messageId" = ${row.id}
+        AND u."instanceId" = ${instanceId}
+    `)
+  }
+  catch (error) {
+    if ((error as { code?: unknown } | undefined)?.code !== '42501') throw error
+    if (Date.now() - receiptDeniedLoggedAt > RECEIPT_DENIED_LOG_QUIET_MS) {
+      receiptDeniedLoggedAt = Date.now()
+      console.warn('[socket] the Evolution database role cannot read "MessageUpdate", so unacknowledged sends are not '
+        + 'counted as dead-socket evidence. Add the "MessageUpdate" grant in docs/whatsapp.md "Reading and searching messages".')
+    }
+    return undefined
+  }
+
+  const seen = new Set(receipts.map(r => r.status))
+  return RECEIPT_RANK.find(status => seen.has(status)) ?? 'PENDING'
 }
 
 export interface MessageSearchOptions {
@@ -447,7 +691,7 @@ export interface MessageSearchHit {
    * to pay for. `pushName` is never an answer on its own; see `authorName` in
    * `mentions.ts`.
    */
-  sender: { identity?: string, pushName?: string }
+  sender: MessageSender
   timestamp?: string
   type?: string
   text: string
@@ -588,30 +832,20 @@ export interface MessagePageOptions {
    * under a LID and a phone number (`whatsapp-identity.ts`), already cut to the
    * token's scope. A predicate in the SQL, never a filter over rows read.
    *
-   * Absent means the whole account, which exists for the **session** surface —
-   * the dashboard's message table — and is unreachable from MCP: every tool goes
-   * through `listMessages()` in `chats.ts`, which takes a non-empty tuple of
-   * JIDs as a required positional argument, so no tool can widen to every chat
-   * by omitting a field. The predicate is emitted whenever this is present, so
-   * an empty array matches nothing rather than everything. `instanceId` below
-   * is unconditional either way.
+   * Required: the whole account has its own query, `listAccountMessagesPage`,
+   * which exists for the **session** surface — the dashboard's message table —
+   * and is unreachable from MCP: every tool goes through `listMessages()` in
+   * `chats.ts`, which takes a non-empty tuple of JIDs as a required positional
+   * argument. An empty array matches nothing rather than everything.
+   * `instanceId` below is unconditional either way.
    */
-  jids?: readonly string[]
+  jids: readonly string[]
   limit: number
   /** 1-based, counting back from the newest. */
   page: number
   since?: string
   until?: string
   includeReactions?: boolean
-  /**
-   * Every term must appear in the message body. Already split, not yet escaped —
-   * matched by the same `bodyMatchesAll` over the same `messageBody` expression
-   * `searchMessages` uses, so a listing and a search agree on what the text of a
-   * message is, and both can use the trigram index.
-   */
-  terms?: string[]
-  /** Which end of the range the first page comes from. Defaults to newest first. */
-  order?: 'newest' | 'oldest'
 }
 
 /**
@@ -682,7 +916,6 @@ export async function listMessagesPage(
   instance: AppInstance,
   options: MessagePageOptions,
 ): Promise<{ records: MessageRecord[], hasMore: boolean, total?: number }> {
-  if (options.terms) assertSearchTerms(options.terms)
   // Database first, deliberately. `resolveEvolutionInstanceId` may call the
   // account's Evolution API, and its 409/503 would otherwise mask the clearer
   // "add your database connection string" refusal for a connection that can
@@ -699,17 +932,6 @@ export async function listMessagesPage(
   const take = options.limit + 1
   const skip = (options.page - 1) * options.limit
 
-  // Matched only when there is something to match, so an ordinary read pays
-  // nothing for it. The body expression is shared with `searchMessages`.
-  const terms = options.terms?.length ? options.terms : undefined
-
-  // The tiebreaker travels with the direction. Evolution's own ordering has
-  // none, and rows sharing a timestamp then land on two pages or on neither —
-  // reversing one half of the pair would reintroduce exactly that.
-  const ordering = (sql: Sql) => options.order === 'oldest'
-    ? sql`"messageTimestamp" ASC, key->>'id' ASC`
-    : sql`"messageTimestamp" DESC, key->>'id' DESC`
-
   let rows: MessagePageRow[]
   try {
     rows = await query(sql => sql<MessagePageRow[]>`
@@ -721,8 +943,7 @@ export async function listMessagesPage(
                ${bestNamed(sql)} AS named, m.id AS "rowId"
         FROM "Message" m
         WHERE m."instanceId" = ${instanceId}
-          ${options.jids === undefined ? sql`` : sql`AND m.key->>'remoteJid' = ANY(${[...options.jids]}::text[])`}
-          ${terms === undefined ? sql`` : bodyMatchesAll(sql, terms)}
+          AND m.key->>'remoteJid' = ANY(${[...options.jids]}::text[])
           ${since === undefined ? sql`` : sql`AND m."messageTimestamp" >= ${since}`}
           ${until === undefined ? sql`` : sql`AND m."messageTimestamp" <= ${until}`}
           ${options.includeReactions ? sql`` : sql`AND m.message->'reactionMessage' IS NULL`}
@@ -731,7 +952,9 @@ export async function listMessagesPage(
       SELECT key, "pushName", "messageType", "messageTimestamp", message, mentioned, "stanzaId",
              COUNT(*) OVER () AS total
       FROM deduped
-      ORDER BY ${ordering(sql)}
+      -- The tiebreaker matters: Evolution's own ordering has none, and rows
+      -- sharing a timestamp then land on two pages or on neither.
+      ORDER BY "messageTimestamp" DESC, key->>'id' DESC
       LIMIT ${take} OFFSET ${skip}
     `)
   }
@@ -750,6 +973,104 @@ export async function listMessagesPage(
     hasMore: rows.length > options.limit,
     total: Number.isFinite(total) ? total : undefined,
   }
+}
+
+export interface AccountMessagePageOptions {
+  limit: number
+  /** 1-based, counting back from the newest (or forward from the oldest). */
+  page: number
+  /** Every term must appear in the body — `bodyMatchesAll`, as `searchMessages`. */
+  terms?: string[]
+  order?: 'newest' | 'oldest'
+}
+
+/**
+ * One page of **every** chat on the account — the dashboard's message table —
+ * built so its cost is the page, not the account (the chat-scoped
+ * `listMessagesPage` reads a chat's whole window to dedupe and count it, which
+ * across a 2M-message account is every row on every page).
+ *
+ * Two differences from the chat read, both deliberate:
+ *
+ * - **Duplicates collapse in time order.** `DISTINCT ON ("messageTimestamp",
+ *   key->>'id')` matches the leading `ORDER BY`, so `message_instance_ts_idx`
+ *   streams rows newest first (incremental sort on the rest) and the `LIMIT`
+ *   stops it — verified on production: page 6 of a 200k-message account in
+ *   ~0.2 s. It relies on copies of one message sharing `messageTimestamp`,
+ *   which is WhatsApp's own timestamp carried in the payload, not insert time.
+ *   Production holds no duplicates left to measure against (the fork's unique
+ *   index removed them); a stock server whose copies disagreed would show such
+ *   a message twice on this table. Display only — MCP never reads through here,
+ *   and the chat read keeps its full dedupe.
+ * - **No exact total.** `COUNT(*) OVER ()` would read the whole window again.
+ *   Without terms there is no total here at all: the dashboard already shows the
+ *   account's cached message count beside this table, and labels it as
+ *   approximate — unless the page reached the end, which knows its total for
+ *   free. With terms and more pages, `total` is a capped count
+ *   (`MATCH_COUNT_CAP`) under its own short timeout (`MATCH_COUNT_TIMEOUT_MS`),
+ *   run after the page: exact below the cap, `totalAtLeast: true` at it. A count
+ *   that fails or times out leaves `total` absent — "not measured" — and never
+ *   fails the page.
+ *
+ * `hasMore` still comes from fetching one row more than the page, as everywhere.
+ */
+export async function listAccountMessagesPage(
+  instance: AppInstance,
+  options: AccountMessagePageOptions,
+): Promise<{ records: MessageRecord[], hasMore: boolean, total?: number, totalAtLeast?: boolean }> {
+  if (options.terms) assertSearchTerms(options.terms)
+  const { query } = await evolutionDbFor(instance)
+  const instanceId = await resolveEvolutionInstanceId(instance)
+
+  const take = options.limit + 1
+  const skip = (options.page - 1) * options.limit
+  const terms = options.terms?.length ? options.terms : undefined
+
+  const filters = (sql: Sql) => sql`
+    ${terms === undefined ? sql`` : bodyMatchesAll(sql, terms)}
+    AND m.message->'reactionMessage' IS NULL`
+
+  // The DISTINCT ON keys lead the ORDER BY in the same order; directions may
+  // differ, and the tiebreaker travels with the direction.
+  const ordering = (sql: Sql) => options.order === 'oldest'
+    ? sql`m."messageTimestamp" ASC, m.key->>'id' ASC`
+    : sql`m."messageTimestamp" DESC, m.key->>'id' DESC`
+
+  let rows: MessageRecord[]
+  try {
+    rows = await query(sql => sql<MessageRecord[]>`
+      SELECT DISTINCT ON (m."messageTimestamp", m.key->>'id')
+             m.key, m."pushName", m."messageType", m."messageTimestamp", m.message,
+             m."contextInfo"->'mentionedJid' AS mentioned
+      FROM "Message" m
+      WHERE m."instanceId" = ${instanceId}
+        ${filters(sql)}
+      ORDER BY ${ordering(sql)}, ${bestNamed(sql)} DESC, m.id
+      LIMIT ${take} OFFSET ${skip}
+    `)
+  }
+  catch (error) {
+    throw readFailure('[read]', 'Reading messages is temporarily unavailable', error)
+  }
+  const hasMore = rows.length > options.limit
+  const records = rows.slice(0, options.limit)
+
+  // Distinct keys among the rows read: copies of one message count once.
+  const totals = await pageTotal(
+    { page: options.page, skip, length: records.length, hasMore, searching: terms !== undefined },
+    query,
+    (tx, sql, limit) => tx<Array<{ n: number, rows: number }>>`
+      SELECT count(DISTINCT k)::int AS n, count(*)::int AS rows FROM (
+        SELECT m.key->>'id' AS k
+        FROM "Message" m
+        WHERE m."instanceId" = ${instanceId}
+          ${filters(sql)}
+        LIMIT ${limit}
+      ) matched`,
+    `[read] account message count for connection ${instance.id}`,
+  )
+
+  return { records, hasMore, ...totals }
 }
 
 /**
@@ -885,31 +1206,11 @@ export async function listChatActivity(
 
 /**
  * `per_jid` from a loose index scan over the per-chat timestamp index — see
- * `listChatActivity`. Two CTEs, `jids` (recursive) then `per_jid`.
- *
- * The jid walk asks the index for the smallest `remoteJid` above the last one,
- * one descent per chat; `IS NOT NULL` on the first step and `>` on the rest keep
- * NULL out. Postgres 17 has no skip scan of its own, hence the recursion.
+ * `listChatActivity`. Two CTEs, `jids` (`distinctJids`) then `per_jid`.
  */
 function perJidBySkipScan(sql: Sql, instanceId: string) {
   return sql`
-    jids AS (
-      (SELECT m.key->>'remoteJid' AS jid
-       FROM "Message" m
-       WHERE m."instanceId" = ${instanceId}
-         AND m.key->>'remoteJid' IS NOT NULL
-       ORDER BY m.key->>'remoteJid'
-       LIMIT 1)
-      UNION ALL
-      SELECT (SELECT m.key->>'remoteJid'
-              FROM "Message" m
-              WHERE m."instanceId" = ${instanceId}
-                AND m.key->>'remoteJid' > j.jid
-              ORDER BY m.key->>'remoteJid'
-              LIMIT 1)
-      FROM jids j
-      WHERE j.jid IS NOT NULL
-    ), per_jid AS (
+    ${distinctJids(sql, instanceId)}, per_jid AS (
       SELECT j.jid,
              last.ts AS last_ts,
              lpad(last.ts::text, 10, '0') || '|' || last.mid || '|' || last.row_id AS last_key
@@ -931,6 +1232,35 @@ function perJidBySkipScan(sql: Sql, instanceId: string) {
       ) last ON true
       WHERE j.jid IS NOT NULL
         AND j.jid <> 'status@broadcast'
+    )
+  `
+}
+
+/**
+ * `jids`: every distinct `remoteJid` of the account, one index descent each,
+ * over any index leading `("instanceId", (key->>'remoteJid'))`. Recursive — the
+ * caller writes `WITH RECURSIVE`. `IS NOT NULL` on the first step and `>` on the
+ * rest keep NULL out; the last row is NULL, so filter `jid` downstream. Postgres
+ * 17 has no skip scan of its own, hence the recursion.
+ */
+function distinctJids(sql: Sql, instanceId: string) {
+  return sql`
+    jids AS (
+      (SELECT m.key->>'remoteJid' AS jid
+       FROM "Message" m
+       WHERE m."instanceId" = ${instanceId}
+         AND m.key->>'remoteJid' IS NOT NULL
+       ORDER BY m.key->>'remoteJid'
+       LIMIT 1)
+      UNION ALL
+      SELECT (SELECT m.key->>'remoteJid'
+              FROM "Message" m
+              WHERE m."instanceId" = ${instanceId}
+                AND m.key->>'remoteJid' > j.jid
+              ORDER BY m.key->>'remoteJid'
+              LIMIT 1)
+      FROM jids j
+      WHERE j.jid IS NOT NULL
     )
   `
 }
@@ -970,17 +1300,45 @@ function perJidByAggregate(sql: Sql, instanceId: string) {
  * `DESC` on the last column matches too (the prefix is the same; a backward
  * scan reads either).
  *
- * Evolution creates no such index; docs/whatsapp.md tells the operator to. So
- * this is per database (`evo:default` or the connection's own), cached ten
- * minutes — an index built while running is picked up without a restart — and
- * a failed check reads as "absent" for a minute, which falls back to the shape
- * that works everywhere rather than gambling on one that needs the index.
- * Absence is logged once per database per process.
+ * Evolution creates no such index; docs/whatsapp.md tells the operator to.
  */
 async function chatTimestampIndexPresent(instance: AppInstance, query: SharedPool['query']): Promise<boolean> {
-  const key = messagePoolKey(instance)
+  return await messageIndexPresent(instance, query, CHAT_TS_INDEX)
+}
 
-  return await chatIndexCache(key, async () => {
+/** What a `"Message"` index must look like for a read to rely on it, and what to log when it is missing. */
+interface MessageIndexSpec {
+  /** `pg_get_indexdef` output, as a `LIKE` pattern. No `_` or `%` inside except as wildcards. */
+  shape: string
+  /** Whether the index carries a `WHERE`. A partial one serves only queries whose predicate implies it. */
+  partial: boolean
+  /** Log prefix, and what the read does instead while the index is missing. */
+  label: string
+  fallback: string
+  missing: string
+}
+
+/** Keyed `<message pool>|<spec.shape>`: one entry per database per index. */
+const indexPresence = staleWhileFailing<boolean>({ ttlMs: 10 * 60_000, retryTtlMs: 60_000, empty: false })
+const indexMissingReported = new Set<string>()
+
+/**
+ * Whether this message database has an index of `spec`'s shape: valid, ready,
+ * matched on `pg_get_indexdef` so an operator's own name for it counts. Per
+ * database (`evo:default` or the connection's own), cached ten minutes — an
+ * index built while running is picked up without a restart — and a failed
+ * check reads as "absent" for a minute, which falls back to the read that works
+ * everywhere rather than gambling on one that needs the index. Absence is
+ * logged once per database per process.
+ */
+async function messageIndexPresent(
+  instance: AppInstance,
+  query: SharedPool['query'],
+  spec: MessageIndexSpec,
+): Promise<boolean> {
+  const key = `${messagePoolKey(instance)}|${spec.shape}`
+
+  return await indexPresence(key, async () => {
     let present: boolean
     try {
       const [row] = await query(sql => sql<Array<{ present: boolean }>>`
@@ -990,35 +1348,47 @@ async function chatTimestampIndexPresent(instance: AppInstance, query: SharedPoo
           WHERE i.indrelid = to_regclass('"Message"')
             AND i.indisvalid
             AND i.indisready
-            AND i.indpred IS NULL
-            AND pg_get_indexdef(i.indexrelid) LIKE ${CHAT_TS_INDEX_SHAPE}
+            AND (i.indpred IS NOT NULL) = ${spec.partial}
+            AND pg_get_indexdef(i.indexrelid) LIKE ${spec.shape}
         ) AS present
       `)
       present = row?.present === true
     }
     catch (error) {
-      console.warn('[chats] could not check "Message" for the chat listing index; listing by full scan for now:', error)
+      console.warn(`${spec.label} could not check "Message" for its index; ${spec.fallback} for now:`, error)
       return undefined
     }
 
-    if (!present && !chatIndexMissingReported.has(key)) {
-      chatIndexMissingReported.add(key)
-      console.warn(
-        '[chats] "Message" has no index on ("instanceId", (key->>\'remoteJid\'), "messageTimestamp"), '
-        + 'so every chat listing reads all of an account\'s messages and large accounts time out. '
-        + 'Create message_instance_chat_ts_idx: see docs/whatsapp.md "Indexes on Evolution\'s tables".',
-      )
+    if (!present && !indexMissingReported.has(key)) {
+      indexMissingReported.add(key)
+      console.warn(`${spec.label} ${spec.missing}`)
     }
-    if (present) chatIndexMissingReported.delete(key)
+    if (present) indexMissingReported.delete(key)
     return present
   })
 }
 
-/** What `pg_get_indexdef` prints for that index, up to the last column. No `_` or `%` inside. */
-const CHAT_TS_INDEX_SHAPE = '%USING btree ("instanceId", ((key ->> \'remoteJid\'::text)), "messageTimestamp"%'
+const CHAT_TS_INDEX: MessageIndexSpec = {
+  // Up to the last column, so `DESC` and extra trailing columns count too.
+  shape: '%USING btree ("instanceId", ((key ->> \'remoteJid\'::text)), "messageTimestamp"%',
+  partial: false,
+  label: '[chats]',
+  fallback: 'listing by full scan',
+  missing: '"Message" has no index on ("instanceId", (key->>\'remoteJid\'), "messageTimestamp"), '
+    + 'so every chat listing reads all of an account\'s messages and large accounts time out. '
+    + 'Create message_instance_chat_ts_idx: see docs/whatsapp.md "Indexes on Evolution\'s tables".',
+}
 
-const chatIndexCache = staleWhileFailing<boolean>({ ttlMs: 10 * 60_000, retryTtlMs: 60_000, empty: false })
-const chatIndexMissingReported = new Set<string>()
+const INSTANCE_TS_INDEX: MessageIndexSpec = {
+  // Up to the second column, so `DESC` and trailing columns count too.
+  shape: '%USING btree ("instanceId", "messageTimestamp"%',
+  partial: false,
+  label: '[last-inbound]',
+  fallback: 'leaving the last received time unknown',
+  missing: '"Message" has no index on ("instanceId", "messageTimestamp"), so the time an account '
+    + 'last received a message is not shown. Create message_instance_ts_idx: see docs/whatsapp.md '
+    + '"Indexes on Evolution\'s tables".',
+}
 
 /**
  * One `(remoteJid, remoteJidAlt)` combination seen on a LID chat's rows.
@@ -1048,13 +1418,52 @@ export interface LidLinkRow {
  * a chat-scoped token's view depend on chats outside its scope — the same reason
  * a phone-number chat's rows are not read for the reverse link.
  *
- * One scan of the account (`instanceId` is the only index), grouped down to
- * distinct combinations, so the result is small — a few rows per person, never
- * per message. Cached by the caller; never on a per-message path.
+ * Small result — a few rows per person, never per message — cached by the
+ * caller, never on a per-message path. **What it costs depends on two indexes
+ * (#222):**
+ *
+ * - **With both** the per-chat timestamp index (`chatTimestampIndexPresent`) and
+ *   `message_lid_alt_idx` (`LID_ALT_INDEX`): proportional to chats plus rows
+ *   carrying an alt, not to messages. The LID chats come from the same loose
+ *   index scan as `listChatActivity` (one descent per distinct `remoteJid`); the
+ *   pairs from the partial index, which holds only rows with `remoteJidAlt` —
+ *   2,131 of 1.96M on the largest production account, every one in a LID chat.
+ *   Each LID chat is returned once with `alt` null, plus once per distinct alt.
+ * - **Otherwise** the old aggregate over every LID chat row: 25 s cold on that
+ *   account (208k LID rows), past the 10 s timeout, so its links never loaded.
+ *
+ * The two answer differently only in `alt`-null rows: the aggregate emits one
+ * where some row of the chat lacks an alt, the index shape for every LID chat.
+ * `shapeLinks` reads a null row only as "this LID chat exists", so the links it
+ * builds are the same. Verified with `EXCEPT` both ways on the non-null pairs and
+ * on the set of LID chats.
+ *
+ * **Keep `key ? 'remoteJidAlt'` a literal, word for word the index's
+ * predicate** — as a bind parameter or reworded, the planner can no longer prove
+ * the partial index applies, and the read scans the account again.
  */
 export async function readLidLinks(instance: AppInstance): Promise<LidLinkRow[]> {
   const { query } = await evolutionDbFor(instance)
-  const instanceId = await resolveEvolutionInstanceId(instance)
+  const [instanceId, skipScan, altIndex] = await Promise.all([
+    resolveEvolutionInstanceId(instance),
+    chatTimestampIndexPresent(instance, query),
+    messageIndexPresent(instance, query, LID_ALT_INDEX),
+  ])
+
+  if (skipScan && altIndex) {
+    return await query(sql => sql<LidLinkRow[]>`
+      WITH RECURSIVE ${distinctJids(sql, instanceId)}
+      SELECT j.jid, NULL::text AS alt
+      FROM jids j
+      WHERE j.jid LIKE '%@lid'
+      UNION
+      SELECT m.key->>'remoteJid', m.key->>'remoteJidAlt'
+      FROM "Message" m
+      WHERE m."instanceId" = ${instanceId}
+        AND m.key ? 'remoteJidAlt'
+        AND m.key->>'remoteJid' LIKE '%@lid'
+    `)
+  }
 
   return await query(sql => sql<LidLinkRow[]>`
     SELECT m.key->>'remoteJid' AS jid, m.key->>'remoteJidAlt' AS alt
@@ -1063,6 +1472,21 @@ export async function readLidLinks(instance: AppInstance): Promise<LidLinkRow[]>
       AND m.key->>'remoteJid' LIKE '%@lid'
     GROUP BY 1, 2
   `)
+}
+
+/**
+ * The partial index `readLidLinks` reads pairs from. Only rows carrying
+ * `remoteJidAlt` — live traffic in LID chats — so it stays tiny. docs/whatsapp.md
+ * has the statement.
+ */
+const LID_ALT_INDEX: MessageIndexSpec = {
+  shape: '%USING btree ("instanceId"%) WHERE (key ? \'remoteJidAlt\'::text)',
+  partial: true,
+  label: '[identity]',
+  fallback: 'reading LID links by full scan',
+  missing: '"Message" has no partial index WHERE key ? \'remoteJidAlt\', '
+    + 'so reading LID links scans every message in an account\'s LID chats and large accounts time out. '
+    + 'Create message_lid_alt_idx: see docs/whatsapp.md "Indexes on Evolution\'s tables".',
 }
 
 /**
@@ -1115,11 +1539,65 @@ export async function lastMessagePayloads(instance: AppInstance, rowIds: string[
   return new Map(rows.map(row => [row.id, row.message]))
 }
 
+/** One stored message, as `download-whatsapp-media` needs it: the key and payload Evolution downloads from. */
+export interface StoredMessage {
+  key: MessageKey | null
+  message: unknown
+  messageType: string | null
+}
+
+/**
+ * One message by its WhatsApp id, **only if it sits in one of `jids`** — the
+ * chats the caller's token reaches, already scope-checked by `expandChat`.
+ *
+ * The chat predicate is the point. Evolution's own media route finds a message
+ * by `key.id` alone, account-wide, so a token scoped to one chat that named a
+ * message id from another would otherwise download that chat's photo. Here the
+ * id is resolved inside the allowed chats or not at all, and the row handed to
+ * Evolution is this one.
+ *
+ * Copies of one message (see `listMessagesPage`) carry the same payload; the
+ * newest is taken, deterministically. Its full key (`remoteJid`, `id`,
+ * `fromMe`) is what goes to Evolution: stock 2.3.7 downloads from the payload
+ * sent with it, and evolution-api-reforged from 3.3.2 reloads by that key.
+ */
+export async function findMessageInChats(
+  instance: AppInstance,
+  jids: readonly [string, ...string[]],
+  messageId: string,
+): Promise<StoredMessage | undefined> {
+  const { query } = await evolutionDbFor(instance)
+  const instanceId = await resolveEvolutionInstanceId(instance)
+
+  let rows: StoredMessage[]
+  try {
+    rows = await query(sql => sql<StoredMessage[]>`
+      SELECT key, message, "messageType"
+      FROM "Message"
+      WHERE "instanceId" = ${instanceId}
+        AND key->>'remoteJid' = ANY(${[...jids]}::text[])
+        AND key->>'id' = ${messageId}
+      ORDER BY "messageTimestamp" DESC, id
+      LIMIT 1
+    `)
+  }
+  catch (error) {
+    throw readFailure('[media]', 'Reading the message is temporarily unavailable', error)
+  }
+  return rows[0]
+}
+
 export interface LidLocalPartOptions {
   /** Only messages with `messageTimestamp` (unix seconds) at or after this. */
   since?: number
   /** Only this local part: answers with it, or with an empty set. */
   localPart?: string
+  /**
+   * Run on the background pool (`evo:…:lids`): one connection, the background
+   * count's minute-long statement timeout, never the slots readers share.
+   * For `lid-guard.ts`' set builds, which must not wait on, or hold up, a send.
+   */
+  background?: boolean
 }
 
 /**
@@ -1135,21 +1613,24 @@ export interface LidLocalPartOptions {
  * A device suffix (`79972425314508:12@lid`) is cut along with the domain, so the
  * answer is the digits a caller would see.
  *
- * Cost: one scan of the account's rows (`@@index([instanceId])` is the only
- * index). The lateral yields only short text values, so the `DISTINCT` hashes a
- * few thousand strings rather than sorting jsonb — none of `listChatActivity`'s
- * spill. `since` and `localPart` narrow what is extracted, not what is read; with
- * `localPart` the query stops at the first hit. `mentionedJid` is checked to be
+ * Cost: without `since`, one scan of the account's rows, spread through the
+ * shared table among other accounts' — 0.5 s warm, up to 9 s cold measured on a
+ * 172k-message account (#319), so never on a send's path. The lateral yields
+ * only short text values, so the `DISTINCT` hashes a few thousand strings rather
+ * than sorting jsonb — none of `listChatActivity`'s spill. With `since`,
+ * `message_instance_ts_idx` reads only the rows from then on; without that
+ * index, `since` narrows what is extracted, not what is read, and the cost is a
+ * full scan again — the answer is the same either way. With `localPart` the
+ * query stops at the first hit. `mentionedJid` is checked to be
  * an array before it is expanded, since `jsonb_array_elements_text` throws on
  * anything else and one odd row must not fail the whole read.
  *
  * Raw driver errors: the caller decides what an unreadable answer means.
  */
 export async function lidLocalParts(instance: AppInstance, options: LidLocalPartOptions = {}): Promise<Set<string>> {
-  const { query } = await evolutionDbFor(instance)
   const instanceId = await resolveEvolutionInstanceId(instance)
 
-  const rows = await query(sql => sql<Array<{ lid: string }>>`
+  const statement = (sql: Sql) => sql<Array<{ lid: string }>>`
     SELECT DISTINCT split_part(split_part(ids.jid, '@', 1), ':', 1) AS lid
     FROM "Message" m
     CROSS JOIN LATERAL (
@@ -1168,9 +1649,78 @@ export async function lidLocalParts(instance: AppInstance, options: LidLocalPart
       ${options.localPart !== undefined
         ? sql`AND split_part(split_part(ids.jid, '@', 1), ':', 1) = ${options.localPart} LIMIT 1`
         : sql``}
-  `)
+  `
+
+  const rows = options.background
+    ? await onBackgroundPool(instance, 'lids', statement)
+    : await (await evolutionDbFor(instance)).query(statement)
 
   return new Set(rows.map(row => row.lid).filter(Boolean))
+}
+
+/** One sender's newest usable push name, from `lidSenderNames`. */
+export interface LidSenderName {
+  /** LID local part, device suffix cut. */
+  lid: string
+  name: string
+  /** `messageTimestamp` of the row it came from, unix seconds. */
+  ts: number
+  /** That row's `key.id`; breaks a tie on `ts`. */
+  id: string
+}
+
+/**
+ * For every LID that sent this account a message as a group participant, the
+ * display name on its newest such row — for `sender-names.ts` (#321).
+ *
+ * Live group rows carry the sender's own `pushName` (what WhatsApp shows as
+ * "~ Name" for someone who is not a saved contact) beside `participant` /
+ * `participantAlt`; history-imported rows carry only the LID digits (#263). So
+ * the live rows are what links a LID to a name for everyone who has posted
+ * since pairing. `fromMe` rows are left out: their push name can be the
+ * device-locale self-label ("Você"). Names that are digits or carry an `@` are
+ * dropped here and again by the caller, which applies `looksLikeIdentifier`.
+ *
+ * Newest by `messageTimestamp`, then `key.id`, then the name itself, each in
+ * byte order — duplicate copies of one message share id and timestamp and can
+ * disagree on `pushName` — so the pick is the same on every run and agrees
+ * with the caller's merge of two reads. The filters (trim, length, digits,
+ * `@`) match the caller's, so the row chosen here is one it keeps.
+ *
+ * Background pool only (`evo:…:names`): without `since` it is one scan of the
+ * account's rows, the same cost as `lidLocalParts`; with it,
+ * `message_instance_ts_idx` reads only the rows from then on. The sort is over
+ * short text, never jsonb. `"Message"` only, so the `wamcp_search` grant covers
+ * it. Raw driver errors: the caller decides what an unreadable answer means.
+ */
+export async function lidSenderNames(instance: AppInstance, options: { since?: number } = {}): Promise<LidSenderName[]> {
+  const instanceId = await resolveEvolutionInstanceId(instance)
+
+  return await onBackgroundPool(instance, 'names', sql => sql<LidSenderName[]>`
+    SELECT DISTINCT ON (s.lid) s.lid, s.name, s.ts, s.id
+    FROM (
+      SELECT split_part(split_part(ids.jid, '@', 1), ':', 1) AS lid,
+             btrim(m."pushName", E' \t\r\n') AS name,
+             m."messageTimestamp" AS ts,
+             COALESCE(m.key->>'id', '') AS id
+      FROM "Message" m
+      CROSS JOIN LATERAL (
+        SELECT m.key->>'participant'
+        UNION ALL SELECT m.key->>'participantAlt'
+      ) AS ids(jid)
+      WHERE m."instanceId" = ${instanceId}
+        ${options.since !== undefined ? sql`AND m."messageTimestamp" >= ${options.since}` : sql``}
+        AND m.key->>'fromMe' = 'false'
+        AND m."pushName" IS NOT NULL
+        AND ids.jid LIKE '%@lid'
+    ) s
+    WHERE s.lid <> ''
+      AND s.name <> ''
+      AND char_length(s.name) <= 100
+      AND s.name !~ '^[+0-9][0-9[:space:]()+-]*$'
+      AND position('@' in s.name) = 0
+    ORDER BY s.lid, s.ts DESC, s.id COLLATE "C" DESC, s.name COLLATE "C" DESC
+  `)
 }
 
 /**
@@ -1297,19 +1847,68 @@ function bestNamed(sql: Sql) {
 }
 
 /**
+ * Who sent a message, unresolved.
+ *
+ * `identity` is what the name directory is asked about (it is keyed on the local
+ * part, so either addressing form resolves). `id` is a stable handle for a group
+ * message's sender, for the caller to show when no name resolves: without it, a
+ * group page of unnamed senders reads as one anonymous voice (#263). It is the
+ * LID's local part where one is known, since history rows only ever give us the
+ * LID, and the same person must not read as two between old and new messages.
+ */
+export interface MessageSender {
+  identity?: string
+  id?: string
+  pushName?: string
+}
+
+/**
  * The sender's identity as stored, preferring the group participant.
  *
- * Baileys writes `participant` for a group message on both the live and the
- * history path, and `participantAlt` — the same person's other addressing form —
- * only on the live one. Either resolves, because the directory is keyed on the
- * local part. For a 1:1 chat there is no participant and the chat's own JID *is*
- * the sender, which is why `remoteJid` is the fallback rather than nothing.
+ * Baileys writes `participant` for a group message on the live path, and
+ * `participantAlt` — the same person's other addressing form — beside it. For a
+ * 1:1 chat there is no participant and the chat's own JID *is* the sender, which
+ * is why `remoteJid` is the fallback there.
+ *
+ * **Never for a group.** History-imported group rows often arrive with no
+ * `participant` at all (measured on prod: most accounts' imports, before and
+ * after the evolution-api-reforged switch). Falling back to `remoteJid` there
+ * named the *group* as the sender of every such message. What those rows do
+ * carry is a numeric `pushName`: the sender's LID local part (matched against
+ * live rows' participants in tens of thousands of rows, against a phone local
+ * part in a few dozen). So it is read as the sender's identity — never as a name
+ * — and the directory turns it into one where it can. `@lid` on the recovered
+ * identity is a lookup key, not a claim: the directory matches on digits alone.
  */
-export function senderOf(row: { key: MessageKey | null, pushName: string | null }): { identity?: string, pushName?: string } {
-  return {
-    identity: row.key?.participant ?? row.key?.participantAlt ?? row.key?.remoteJid,
-    pushName: row.pushName ?? undefined,
+export function senderOf(row: { key: MessageKey | null, pushName: string | null }): MessageSender {
+  const { participant, participantAlt, remoteJid } = row.key ?? {}
+  const pushName = row.pushName ?? undefined
+
+  const stated = participant || participantAlt
+  if (stated) {
+    const lid = [participant, participantAlt].find(jid => jid?.endsWith('@lid'))
+    return { identity: stated, id: localPart(lid ?? stated), pushName }
   }
+
+  if (remoteJid?.endsWith('@g.us')) {
+    const recovered = identityFromPushName(pushName)
+    return recovered
+      ? { identity: recovered, id: localPart(recovered) }
+      : { pushName }
+  }
+
+  return { identity: remoteJid, pushName }
+}
+
+/** A bare LID, or a LID JID, standing where a push name should be. */
+function identityFromPushName(pushName: string | undefined): string | undefined {
+  const digits = pushName?.trim().match(/^(\d{6,20})(?:@lid)?$/)?.[1]
+  return digits ? `${digits}@lid` : undefined
+}
+
+/** Local part without a device suffix (`123:4@lid` → `123`), so one person reads as one id. */
+function localPart(jid: string): string {
+  return jid.split('@')[0]?.split(':')[0] ?? ''
 }
 
 /**

@@ -12,7 +12,10 @@ The hosted offering is two services:
 - **The cloud service** (`apps/cloud`) sells plans. It owns Stripe (Checkout,
   the Customer Portal, the webhook, seat billing) and writes each
   organization's limits. It also keeps a Brevo CRM contact for every user
-  (see [CRM (Brevo)](#crm-brevo)). PostHog product analytics joins it later.
+  (see [CRM (Brevo)](#crm-brevo)).
+
+The web app also sends product analytics from the browser to PostHog (see
+[Product analytics (PostHog)](#product-analytics-posthog)).
 
 Self-hosted deployments never run the cloud service.
 
@@ -27,7 +30,7 @@ Self-hosted deployments never run the cloud service.
 | Requests | unlimited, subject to [rate limits](#rate-limits) | the same |
 | Telemetry | always on, stored 30 days | optional, off by default |
 | WhatsApp history at pairing | recent only | recent, or full if chosen |
-| Telegram history at linking | last 90 days | the deployment's setting (365 days by default) |
+| Telegram history at linking | last 90 days, up to 20,000 messages per chat | the deployment's setting (365 days by default), 20,000 messages per chat to start, more per chat on request |
 
 **WhatsApp history.** Every new WhatsApp connection imports the recent history
 by default: what WhatsApp hands any linked browser, rather than everything the
@@ -49,7 +52,13 @@ in `apps/web/server/utils/instances.ts`, with the number in
 bridge stores it on the session, so it is decided at linking, like WhatsApp's:
 an account linked under Pro keeps its longer history after a move to Free, and
 an account linked under Free fetches further back only once it is unlinked and
-linked again. New messages are kept either way, and a bring-your-own bridge is
+linked again. Every plan also stops each chat at `TELEGRAM_BACKFILL_MAX_PER_CHAT`
+messages (20,000 by default), which a busy group reaches long before 90 days.
+The plan copy quotes that number from `TELEGRAM_HISTORY_MESSAGES_PER_CHAT` in
+`apps/web/shared/history.ts`; change both together. On Pro a manager can load
+another 20,000 for one chat from the connection's Chats list, as often as they
+like (`POST /api/instances/:id/telegram/backfill`); the day limit still ends it.
+Free gets 402 `plan_limit` there, by the same `historyLimited` rule. New messages are kept either way, and a bring-your-own bridge is
 never capped. A bridge too old to store the cap makes linking on Free answer
 503, with the reason in the web log, rather than pair uncapped. See
 [What syncs](telegram.md#what-syncs).
@@ -154,8 +163,8 @@ UPDATE app.organizations SET max_connections = NULL, max_tokens = NULL, max_memb
 
 ## Account events
 
-On the hosted deployment the web app also records account and organization changes in `app.hosted_events`. The cloud service reads them. Billing acts on membership changes (to bill seats) and on deleted organizations (to cancel what they were paying for). The CRM sync acts on signups, email and membership changes, and plan changes. Product analytics (PostHog) will read the same rows later; tool-call telemetry and its reasons are never among them. The changes recorded:
-- signups and email changes;
+On the hosted deployment the web app also records account and organization changes in `app.hosted_events`. The cloud service reads them. Billing acts on membership changes (to bill seats) and on deleted organizations (to cancel what they were paying for). The CRM sync acts on signups, email and membership changes, plan changes, and deleted accounts. PostHog erasure acts on deleted accounts and organizations. Tool-call telemetry and its reasons are never among these rows. The changes recorded:
+- signups, email changes and account deletions;
 - organizations created and deleted;
 - members joining, leaving and changing role;
 - connections and tokens created and removed;
@@ -165,6 +174,148 @@ On the hosted deployment the web app also records account and organization chang
 Each consumer keeps its own position in `cloud.cursors`, and nothing deletes rows. A consumer added later therefore starts from the whole backlog.
 
 Events never contain credentials, connection strings, chat or table names, message content or tool arguments. Email addresses appear only on user events. A self-hosted deployment writes none.
+
+Deleting an account strips the personal data from its earlier events instead of deleting them (see [Data deletion requests](#data-deletion-requests)).
+
+## Data deletion requests
+
+When someone asks for their data to be erased (GDPR Art. 17), ask them to delete their account themselves: profile page → **Delete account**. Most of the erasure then happens on its own. There is no admin route that deletes someone else's account.
+
+**Done by the deletion itself:**
+
+- the account, its sessions, two-factor factors, connector tokens, token tool-call history, pending verifications and password resets;
+- when they were the organization's only member: the organization, its invitations and every connection. A WhatsApp connection is deleted on Evolution too, with its messages, chats and contacts; a Telegram connection's bridge session is deleted with its synced chats; an IMAP connection's synced headers go with it;
+- their Brevo contact (the CRM consumer deletes it within about 15 seconds of the `user.deleted` event);
+- their PostHog person, with its events, and the name on their organization's PostHog group when the organization went too (see [Erasure from PostHog](#erasure-from-posthog)). Only when `POSTHOG_PERSONAL_API_KEY` is set on the cloud service; otherwise delete the person in PostHog by hand, searching by the user id;
+- **personal data in `app.hosted_events`.** The rows stay, since every consumer keeps its place in them with a cursor, but in the same transaction as the deletion `user.signed_up` loses `email` and `name`, `user.email_changed` loses `from` and `to`, and, when the organization went too, `org.created` loses `name`.
+
+**Not done, by hand or not at all:**
+
+- **Evolution's `"IsOnWhatsapp"` cache.** Evolution keeps one table of numbers seen by any account on the server: contacts (including every contact a history import brings in at pairing), message senders, group participants and number lookups. No column names the account, so nothing links a row to the deleted connection, and the app only ever reads Evolution's database. The contacts' numbers are those people's data, not the requester's, and cannot be traced back to the account, so they are not part of the request. What bounds them is age: Evolution reads only rows refreshed within `DATABASE_SAVE_IS_ON_WHATSAPP_DAYS` (7), and since fork 3.4.0 deletes older ones every hour ([evolution-api-reforged#99](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/99)). The requester's own number is theirs: remove it by hand if they give it to you (the connection, and the number Evolution recorded on it, are gone by now):
+
+  ```sql
+  SELECT "remoteJid", "jidOptions" FROM "IsOnWhatsapp"
+  WHERE "remoteJid" = '<digits>@s.whatsapp.net' OR "jidOptions" LIKE '%<digits>%';
+  -- then the same WHERE with DELETE FROM "IsOnWhatsapp"
+  ```
+
+  It is a cache: a later lookup of the number writes the row again.
+- **Backups and logs.** Railway keeps daily Postgres backups for 6 days, and logs for as long as the plan's log retention. Neither can be edited; the data ages out of both.
+
+**Checking.** Nothing should come back from either query:
+
+```sql
+SELECT id FROM app.users WHERE lower(email) = lower('<address>');
+SELECT id, type FROM app.hosted_events WHERE payload::text ILIKE '%<address>%';
+```
+
+The second reads the whole outbox; run it at a quiet hour. Accounts deleted before the scrub existed (before #322) still hold their address. Find the account's rows from it and strip them the same way:
+
+```sql
+-- the user id, and the organization if it was deleted with the account
+SELECT user_id FROM app.hosted_events WHERE type = 'user.signed_up' AND payload->>'email' ILIKE '<address>';
+SELECT org FROM app.hosted_events WHERE type = 'org.deleted' AND user_id = '<user id>';
+
+UPDATE app.hosted_events SET payload = payload - 'email' - 'name' WHERE user_id = '<user id>' AND type = 'user.signed_up';
+UPDATE app.hosted_events SET payload = payload - 'from' - 'to' WHERE user_id = '<user id>' AND type = 'user.email_changed';
+UPDATE app.hosted_events SET payload = payload - 'name' WHERE org = '<org id>' AND type = 'org.created';
+```
+
+An address the account changed away from appears only under `from`/`to` of `user.email_changed`; search for it there if the signup row names a newer one.
+
+## Revenue data
+
+The cloud service keeps revenue numbers in Postgres, so they can be queried and joined with `app` without asking Stripe. Two tables in the `cloud` schema:
+
+**`cloud.stripe_subscriptions`**: one row per Stripe subscription, keyed on its Stripe id. Every time the service re-reads a customer's subscriptions (on each webhook and in the hourly reconcile) it upserts what it read, in the same transaction that writes the plan columns. That costs no extra Stripe calls, except one per coupon Stripe did not expand, and an invoice read for each subscription not yet known to have been paid (below). The table is therefore never more than about an hour behind Stripe, even if a webhook is lost. The reconcile also runs a minute after each boot. Rows are never deleted: canceled subscriptions are what trial conversion and churn are counted from.
+
+| Column | Meaning |
+| --- | --- |
+| `id`, `customer_id`, `organization_id` | Stripe subscription and customer ids; the organization it was synced for (no foreign key: it outlives a deleted organization) |
+| `status`, `created`, `start_date`, `trial_start`, `trial_end`, `cancel_at`, `canceled_at`, `ended_at`, `current_period_end` | as Stripe reports them |
+| `currency`, `interval`, `interval_count` | billing period (all items of a subscription share it) |
+| `base_price_id`, `base_unit_amount`, `seat_price_id`, `seat_unit_amount`, `seat_quantity` | the base price and the seat item. The seat item is the one on `STRIPE_PRICE_SEAT`. |
+| `period_amount` | every item's unit amount × quantity for one period, before discounts, in cents |
+| `items` | every item as `{ price_id, product_id, unit_amount, quantity }` |
+| `coupon_id`, `percent_off`, `amount_off`, `discount_start`, `discount_end` | the subscription's discount, so 100%-off comp accounts can be told apart. Stripe allows several discounts on one subscription; only the first is stored, and the service logs a warning when there are more. Item-level discounts are not read. |
+| `first_paid_at` | when the subscription's first invoice with a non-zero amount was paid. `NULL` = none found: never paid (still in or past its trial with every charge failing, or a comp at $0), or not read yet. Never cleared once set. |
+| `first_paid_checked_at` | when the service last read the subscription's invoices for `first_paid_at`. Invoices are read on every sync while a subscription past its trial has no `first_paid_at`, and once more after it ends. A failed read is logged and leaves both columns as they were. |
+| `updated_at` | last sync |
+
+It holds no email address or name. Join through `app.organizations.stripe_customer_id` (or `organization_id`), and on to `app.memberships` / `app.users` when you need people.
+
+**`cloud.revenue_daily`**: one row per day, Eastern time (`America/New_York`). The row for a day describes the end of that day (midnight Eastern). It is written once the first reconcile that finished after midnight has run, so usually within about an hour. It is computed from `cloud.stripe_subscriptions` alone. The run is claimed through `cloud.daily_jobs` (lease and finished day, like the CRM activity pass), so replicas compute it once.
+
+| Column | Meaning |
+| --- | --- |
+| `day` | the Eastern date |
+| `mrr_cents` | subscriptions that are paying (see below), with discounts applied, normalized to a month (yearly ÷ 12, weekly × 52/12). Trials are excluded. |
+| `paying` | paying subscriptions whose discounted amount is above zero, so comps are not counted |
+| `trialing` | subscriptions inside their trial |
+| `past_due` | subscriptions in `past_due`. `NULL` on backfilled rows. |
+| `canceled_today` | subscriptions that ended that day after having paid (`first_paid_at` set) |
+| `trials_canceled_today` | subscriptions that ended that day without leaving their trial |
+| `trials_converted_today` | trials that ended that day with the subscription carrying on |
+| `backfilled` | reconstructed from dates rather than snapshotted (below) |
+| `computed_at` | when the row was written |
+
+"Paying" means: started, past any trial, not ended, and not `incomplete` / `incomplete_expired`. A subscription that is still running also has to be `active`, or `past_due` with a `first_paid_at` before the end of the day: a subscription whose first charge after the trial keeps failing has never paid, and is not revenue while Stripe retries it. `unpaid` and `paused` are excluded, like trials. A subscription that has ended since counts only if it was ever paid (`first_paid_at` set), since its status on that day is unknown. Amounts are added up as they are, across currencies; everything is sold in USD.
+
+Live queries that compute MRR should use the same rule, so they agree with the day's row:
+
+```sql
+s.ended_at IS NULL
+AND (s.status = 'active' OR (s.status = 'past_due' AND s.first_paid_at IS NOT NULL))
+```
+
+**Rebuilding past rows.** Rows written before `first_paid_at` existed (before #359) counted never-paid `past_due` subscriptions. To recompute a range with the current rule, delete those rows; the next daily run (after the next midnight Eastern) backfills them. They come back as `backfilled`, so `past_due` reads `NULL` for them:
+
+```sql
+DELETE FROM cloud.revenue_daily WHERE day >= '2026-11-04';
+```
+
+The job fills every missing day between the first stored row and yesterday, so deleting a range is enough. Rows that were real snapshots lose their `past_due` count this way.
+
+Stripe has no API for historical MRR, so this table is the history from the day it shipped. **Backfill:** on its first run, and for any day the service missed (it was down over midnight), the job reconstructs the missing days from each subscription's start, trial and end dates and marks them `backfilled`. Those days use each subscription's *current* price, seat count and discount, can't know which subscriptions were past due, and only cover subscriptions whose organization still existed when the service first synced it. Treat them as an estimate.
+
+**Checking against Stripe.** Compare the latest non-backfilled row with the Stripe dashboard's MRR and active subscribers. Stripe's own MRR may differ slightly: it counts some discounts and past-due subscriptions on its own rules, and it reports in real time where the row is the end of yesterday.
+
+The internal analytics connector reads both tables. It is not scoped to an allowlist (`allTables`), so nothing needs adding. If it is ever scoped, add `cloud.stripe_subscriptions` and `cloud.revenue_daily`.
+
+## Product analytics (PostHog)
+
+The web UI loads PostHog's browser library when `NUXT_PUBLIC_POSTHOG_KEY` is set **and** the deployment is hosted (`NUXT_CLOUD_URL` set). A self-hosted deployment never loads it, even with a key. Events go through our reverse proxy at `https://r.getautomata.app` (in front of PostHog US, so ad blockers that list `*.posthog.com` don't drop them); `NUXT_PUBLIC_POSTHOG_HOST` overrides it, `NUXT_PUBLIC_POSTHOG_UI_HOST` (default `https://us.posthog.com`) is only for links PostHog builds. The MCP endpoint sends nothing to PostHog.
+
+- **No cookies.** PostHog keeps its state in memory, so there is no consent banner. A visitor who is not signed in counts as a new person on each page load. The only thing stored in the browser is an opt-out flag, in localStorage, for users whose organization has telemetry off.
+- **Follows the organization's Telemetry switch** (Organization page). Free requires it, so Free users are always captured. On Pro it is the admin's choice, off by default: when a member of a Pro organization with Telemetry off signs in, the browser sends one `telemetry_opted_out` event under their user id (no email), sets `telemetry_opted_out` on their PostHog person, and then stops sending anything. Turning the switch back on resumes capture in that browser.
+- **Identified by user id**, with email and name as person properties, once signed in and only where the organization records telemetry. The organization is a PostHog group (`organization`, with its name and plan).
+- **Product events**, besides pageviews and autocapture: `connection_created` (kind, whether on the user's own server, WhatsApp full-history choice), `connection_deleted` (kind), `token_created` (kind, expiry, tool/chat/table scope as switches and a tool count, whether issued to another member) and `token_revoked` — each with the connection id, sent from the browser once the server has answered. Never labels, chat/folder/table names, hosts or token secrets. Don't bill from them.
+- **Erased when the account is deleted**, by the cloud service (below).
+- **What is never sent.** Autocapture masks all element text and attributes, so a click on a message, chat, contact or form field sends no content. Session replay, surveys, heatmaps and exception capture are off. URLs lose their query and hash (verification and password-reset links carry tokens there), and invitation links are sent as `/invite/:code`.
+
+### Erasure from PostHog
+
+The cloud service removes a deleted account from PostHog. Its `analytics-erasure` consumer reads the outbox, with its own cursor:
+
+- `user.deleted`: deletes the person whose distinct id is the user id (`POST /api/projects/:id/persons/bulk_delete/`), with their events and recordings. PostHog removes the person within minutes and the events in a later background run.
+- `org.deleted`: unsets `name` on the organization's `organization` group. PostHog has no API that deletes a group; what is left is the organization id and its plan.
+
+Nothing it sends holds an email address. A person PostHog never saw (deleted before PostHog was added, or a browser that blocked it) counts as done.
+
+Setup on the cloud service:
+
+1. In PostHog (project settings → Personal API keys), create a key scoped to the Automata project with **Person: write** and **Group: write** (which includes read).
+2. Set:
+
+   ```bash
+   POSTHOG_PERSONAL_API_KEY=phx_…
+   POSTHOG_PROJECT_ID=726903
+   # POSTHOG_API_URL=https://us.posthog.com   (default; never the r.getautomata.app proxy, which only forwards events)
+   ```
+
+`POSTHOG_PERSONAL_API_KEY` turns it on. Without it nothing is erased, the startup log says so, and `POSTHOG_PROJECT_ID` / `POSTHOG_API_URL` are ignored (and named). With the key set, the project id is required. `/health` reports `analyticsErasure: configured | unconfigured`.
+
+The cursor starts at the oldest event, so the first run also erases every account deleted before this existed. No answer, a 5xx, a rate limit, a refused key or a wrong project (404) stops the cursor just before that event and retries; the log names the variable to check. A deletion PostHog reports as incomplete is retried too. Anything else PostHog refuses is logged with the user or organization id, for someone to delete by hand, and passed over, so one bad event does not hold up every later deletion.
 
 ## CRM (Brevo)
 
@@ -195,8 +346,51 @@ A contact is keyed on the user's id (Brevo's `ext_id`), so an email change updat
 | `INVITED` | whether they signed up through an invitation |
 | `ORG_ID`, `ORG_NAME`, `ORG_ROLE` | their organization and role (`admin` / `member`) |
 | `PLAN` | the organization's current plan (`Free`, `Pro`, `Pro (trial)`) |
+| `LAST_MCP_USE` | the UTC day of the user's last MCP call on their organization's connections; empty if none, or while Telemetry is off |
+| `ORG_LAST_MCP_USE` | the same for anyone in their organization |
 
-That is the whole list. Nothing about connections, tokens or usage is sent. The service creates any missing attribute when it starts, and refuses to start the sync if one exists with a different type.
+That is the whole list. Nothing about connections or tokens is sent, and of usage only those two dates. They follow the organization's **Telemetry** switch (always on for Free, the admin's choice on Pro): while it is off they are not sent, and a date already in Brevo is cleared. The service creates any missing attribute when it starts, and refuses to start the sync if one exists with a different type.
+
+Promo campaigns for Free users only: filter on `PLAN` equals `Free`. Winback: filter on `ORG_LAST_MCP_USE` older than N days (empty = never used, or Telemetry off).
+
+**Activity dates are synced daily, not per event.** A call writes no outbox event, and neither does turning Telemetry off. Once per UTC day (checked every ten minutes, so a restart or a pause resumes soon) the service compares each member's current dates with what it last sent (`cloud.crm_last_use`) and updates only the contacts that differ, through the same upsert as everything else. `cloud.daily_jobs` holds the finished day and a lease, so replicas run it once. The first run after deploying sends every user who has ever made a call. Event-driven updates carry the current dates too.
+
+**How a date is cleared:** Brevo does not document how to empty an attribute. Tested against a real contact (2026-11-12): an update sending `""` empties a date attribute; `null` is answered 204 and **ignored**. The service sends `""` (`CLEARED` in `crm.ts`). If Brevo's behaviour ever changes, a cleared date would silently stay — re-test by setting `LAST_MCP_USE` on a contact, sending `""`, and reading it back.
+
+### Self-hoster update mail
+
+A self-hosted install's first-run setup (`/welcome`, last step) offers its admin
+update mail: breaking changes and security advisories, explicitly no marketing.
+The install's server posts `{ email, version }` to the cloud service's public
+`POST /self-host/updates` (default target `https://billing.getautomata.app/self-host/updates`,
+`NUXT_SELF_HOST_UPDATES_URL` on the install). The hosted offering never offers it.
+
+- Stored in `cloud.self_host_subscribers` (lower-cased address, version,
+  `synced_at`, `refused_at`). Storing is the promise; the Brevo list is a copy.
+- Added to `BREVO_SELF_HOST_LIST` (optional, needs `BREVO_API_KEY`, must differ
+  from the other two lists) by a create-or-update with only the list id — no
+  attributes, so a hosted user's contact at the same address keeps everything.
+  A failed add is retried every ten minutes; an address Brevo refuses for good
+  gets `refused_at`. `/health` reports `selfHostUpdates: stored-only | syncing | confirming`.
+- **Double opt-in** with `BREVO_SELF_HOST_DOI_TEMPLATE` (a Brevo template id;
+  needs `BREVO_SELF_HOST_LIST`). Instead of adding the address, the service asks
+  Brevo to mail that template; Brevo adds the contact to the list only when its
+  `{{ doubleoptin }}` link is clicked, then sends the browser to
+  `BREVO_SELF_HOST_REDIRECT_URL` (default
+  `https://billing.getautomata.app/self-host/confirmed`, a static page this
+  service serves). `synced_at` then means Brevo accepted the request, not that
+  the address is on the list. At most one confirmation email per address a day
+  (`doi_sent_at`, claimed before the call); resubmitting after that sends a
+  fresh link. A refusal from Brevo while confirming is retried a day later
+  rather than marking the address refused, since a wrong template id looks the
+  same. The setup page says "check your inbox" when the cloud answers
+  `confirm: true`. Production template: id 3, "Self-hosted updates – double opt-in".
+- Public, so throttled in memory: 5 per caller address and 300 in total per
+  hour. The answer is the same whether the address was new. Addresses and IPs
+  are never logged.
+- Without `BREVO_SELF_HOST_DOI_TEMPLATE` there is no double opt-in: anyone can
+  submit any address. Either way, mail sent to this list must stay to what was
+  promised, and carry Brevo's unsubscribe link.
 
 ### Setting it up
 
@@ -298,6 +492,21 @@ people type, the coupon on its own has none. A code applied at Checkout stays on
 the subscription, so a 100%-off-forever code keeps invoices at $0 while the
 organization reads as Pro.
 
+To advertise a code, set `NUXT_PROMO` on the **web** service:
+
+```
+NUXT_PROMO=Thanksgiving,2026-12-01,THANKSGIVING2026,50% off Pro for 6 months
+```
+
+Holiday, last day (inclusive, US Eastern), code, details — the details may
+contain commas. Organizations on Free get a banner at the top of every page
+(not on the first-run setup) reading "Thanksgiving offer: 50% off Pro for 6
+months with code THANKSGIVING2026", with an Upgrade link for admins. It
+disappears after the end date by itself; clear the variable to stop it sooner.
+The banner only advertises the code: create the code in Stripe first, and give
+it its own expiry there if it should stop working too. A malformed value shows
+no banner and logs `[promo]` at the first page load.
+
 ### 6. Deploy the cloud service
 
 On Railway, add a service from this repository:
@@ -311,7 +520,7 @@ Set its variables:
 CLOUD_DATABASE_URL=postgres://…        # the same database as the web app's NUXT_DATABASE_URL
 CLOUD_ADMIN_KEY=…                      # openssl rand -hex 32; the web app sends it on every call
 APP_URL=https://mcp.getautomata.app    # the web app's public address: Checkout returns here
-STRIPE_SECRET_KEY=rk_live_…            # the restricted key
+STRIPE_SECRET_KEY=rk_live_…            # the restricted key; needs Invoices: Read (revenue data)
 STRIPE_WEBHOOK_SECRET=whsec_…
 STRIPE_PRICE_BASE=price_…
 STRIPE_PRICE_SEAT=price_…
@@ -321,17 +530,17 @@ STRIPE_PRICE_SEAT=price_…
 
 This is what lets a Railway PR environment start. Railway never copies sealed variables into a PR environment, so the two secrets go missing while the price ids arrive. The preview then runs without billing. To test Checkout in previews, give the PR environment's base environment unsealed **test-mode** values. Never use live keys there.
 
-`GET /health` answers `{ ok, app, billing, crm }`. `app` is `waiting` until the web app has run its migrations; the cloud service waits for them rather than failing. `billing` is `configured` when `STRIPE_SECRET_KEY` is set, else `unconfigured`. The service listens on `CLOUD_PORT`, else `PORT`, else 8096, and refuses to start with a `CLOUD_ADMIN_KEY` shorter than 24 characters.
+`GET /health` answers `{ ok, app, billing, crm, selfHostUpdates }`. `app` is `waiting` until the web app has run its migrations; the cloud service waits for them rather than failing. `billing` is `configured` when `STRIPE_SECRET_KEY` is set, else `unconfigured`. The service listens on `CLOUD_PORT`, else `PORT`, else 8096, and refuses to start with a `CLOUD_ADMIN_KEY` shorter than 24 characters.
 
 **Database access.** The service connects to the web app's database. It reads `app` tables, writes only organizations' billing and limit columns, `app.hosted_events` and `app.entitlement_defaults`, and keeps its own state in a `cloud` schema it creates. The simplest setup reuses the web app's database URL. To narrow it, give it a role with:
 - `USAGE` on the `app` schema;
 - `SELECT` on `app.organizations`, `app.memberships`, `app.hosted_events`, `app.migrations` and `app.entitlement_defaults` (its `INSERT … ON CONFLICT DO UPDATE` reads the row it replaces);
-- with the CRM sync on, `SELECT (id, email, name, created, marketing_consent_at)` on `app.users`;
+- with the CRM sync on, `SELECT (id, email, name, created, marketing_consent_at)` on `app.users`, and for the activity dates `SELECT (instance, assigned_to, last_used_at)` on `app.mcp_tokens` and `SELECT (id, org)` on `app.instances`;
 - `UPDATE` on `app.organizations`;
 - `INSERT` on `app.hosted_events` and `INSERT, UPDATE` on `app.entitlement_defaults`;
-- `CREATE` on the database, or an existing `cloud` schema it owns.
+- `CREATE` on the database, or an existing `cloud` schema it owns. Everything in `cloud`, including `cloud.stripe_subscriptions` and `cloud.revenue_daily`, is created by the service and owned by its role, so they need no further grant. A separate analytics role that should read them needs `USAGE` on `cloud` and `SELECT` on the two tables.
 
-It never needs `app.instances`, where connection credentials live.
+It never needs the credential columns of `app.instances`.
 
 ### 7. Point the web app at it
 

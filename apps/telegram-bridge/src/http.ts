@@ -1,9 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import type { BridgeConfig } from './config.ts'
 import { digestsEqual, hashKey } from './crypto.ts'
 import { HttpError, describeError, telegramNotConfigured } from './http-error.ts'
-import type { SessionManager } from './sessions.ts'
+import type { CountsMode, SessionManager } from './sessions.ts'
 
 /**
  * The bridge's HTTP API, shaped like Evolution's: one global admin key creates
@@ -21,11 +23,21 @@ import type { SessionManager } from './sessions.ts'
 
 const MAX_BODY_BYTES = 16 * 1024
 
+/** The app's image cap (5 MiB, `MAX_SEND_IMAGE_BYTES`) as base64, plus the caption and JSON around it. */
+const MAX_PHOTO_IMAGE_BYTES = 5 * 1024 * 1024
+const MAX_PHOTO_BODY_BYTES = Math.ceil(MAX_PHOTO_IMAGE_BYTES / 3) * 4 + 64 * 1024
+
 type Access = 'public' | 'admin' | 'session'
 
 interface Reply {
   status: number
   body?: unknown
+  /**
+   * A raw byte answer, written chunk by chunk as it is produced and never held
+   * whole (media). Errors before the first chunk still answer as JSON; one after
+   * it can only end the connection, which the caller reads as a broken download.
+   */
+  stream?: { headers: Record<string, string>, chunks: AsyncIterable<Buffer>, signal?: AbortSignal }
 }
 
 interface Route {
@@ -39,7 +51,10 @@ interface Route {
    * unauthenticated caller learns nothing about the configuration from it.
    */
   needsTelegram?: boolean
-  handle: (request: { id: string, body: unknown, query: URLSearchParams }) => Promise<Reply>
+  /** Body cap for this route, when it needs more than `MAX_BODY_BYTES`. Read only after authentication. */
+  maxBody?: number
+  /** `signal` aborts when the caller disconnects before the answer is written. */
+  handle: (request: { id: string, body: unknown, query: URLSearchParams, signal: AbortSignal }) => Promise<Reply>
 }
 
 const createBody = z.object({
@@ -57,6 +72,10 @@ const webhookBody = z.object({
   headers: z.record(z.string().regex(/^[A-Za-z0-9-]{1,64}$/), z.string().max(512))
     .refine(headers => Object.keys(headers).length <= 10, 'at most 10 headers')
     .default({}),
+})
+
+const backfillBody = z.object({
+  chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits'),
 })
 
 const resolveBody = z.object({ query: z.string().trim().min(1).max(256) })
@@ -83,6 +102,28 @@ const sendBody = z.object({
   // Telegram's own limit for one text message.
   text: z.string().min(1).max(4096),
   replyToMessageId: z.number().int().positive().max(2_147_483_647).optional(),
+})
+
+const sendPhotoBody = z.object({
+  chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits'),
+  // Telegram's caption limit for an ordinary account; empty = no caption.
+  caption: z.string().max(1024).default(''),
+  // Only what the app sends after checking the bytes: both go as a photo.
+  mimeType: z.enum(['image/jpeg', 'image/png']),
+  image: z.string().min(1).max(Math.ceil(MAX_PHOTO_IMAGE_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]*={0,2}$/, 'base64'),
+})
+
+/**
+ * The bridge's own ceiling on one media download, whatever the caller asks
+ * for. The file is streamed, not held, but a download still occupies one of
+ * the few media slots of a process every linked account shares.
+ */
+const MEDIA_MAX_BYTES = 50 * 1024 * 1024
+
+const mediaQuery = z.object({
+  chatId: z.string().regex(/^-?\d{1,20}$/, 'a chat id as a string of digits'),
+  messageId: z.coerce.number().int().positive().max(2 ** 31 - 1),
+  maxBytes: z.coerce.number().int().positive().max(MEDIA_MAX_BYTES).default(MEDIA_MAX_BYTES),
 })
 
 export function createBridgeServer(manager: SessionManager, config: BridgeConfig): Server {
@@ -113,10 +154,12 @@ export function createBridgeServer(manager: SessionManager, config: BridgeConfig
     },
     {
       label: 'GET /sessions/:id/state', method: 'GET', pattern: /^\/sessions\/([^/]+)\/state$/, access: 'session',
-      // Counts are cached per session for 30 s; `?fresh=counts` reads them now.
+      // Counts are cached per session (see COUNTS_TTL_MS); `?fresh=counts` reads
+      // them now, `?counts=0` leaves them out (health checks). A slow count
+      // leaves `stats` stale or absent, never fails the request (#224).
       handle: async ({ id, query }) => ({
         status: 200,
-        body: await manager.state(id, { freshCounts: query.get('fresh') === 'counts' }),
+        body: await manager.state(id, { counts: countsMode(query) }),
       }),
     },
     {
@@ -155,6 +198,12 @@ export function createBridgeServer(manager: SessionManager, config: BridgeConfig
       }),
     },
     {
+      // Asks for more of one chat's older history. Stored and paced by backfill;
+      // no Telegram request here, but nothing would fetch it without credentials.
+      label: 'POST /sessions/:id/backfill', method: 'POST', pattern: /^\/sessions\/([^/]+)\/backfill$/, access: 'session', needsTelegram: true,
+      handle: async ({ id, body }) => ({ status: 202, body: await manager.extendBackfill(id, parse(backfillBody, body).chatId) }),
+    },
+    {
       label: 'POST /sessions/:id/resolve', method: 'POST', pattern: /^\/sessions\/([^/]+)\/resolve$/, access: 'session', needsTelegram: true,
       handle: async ({ id, body }) => ({ status: 200, body: await manager.resolve(id, parse(resolveBody, body).query) }),
     },
@@ -179,6 +228,23 @@ export function createBridgeServer(manager: SessionManager, config: BridgeConfig
         return { status: 200, body: await manager.send(id, chatId, text, replyToMessageId) }
       },
     },
+    {
+      label: 'POST /sessions/:id/send-photo', method: 'POST', pattern: /^\/sessions\/([^/]+)\/send-photo$/, access: 'session', needsTelegram: true,
+      maxBody: MAX_PHOTO_BODY_BYTES,
+      handle: async ({ id, body }) => {
+        const { chatId, caption, mimeType, image } = parse(sendPhotoBody, body)
+        const bytes = Buffer.from(image, 'base64')
+        if (bytes.length === 0 || bytes.length > MAX_PHOTO_IMAGE_BYTES) throw new HttpError(400, 'image: empty or too large')
+        return { status: 200, body: await manager.sendPhoto(id, chatId, bytes, mimeType, caption) }
+      },
+    },
+    {
+      label: 'GET /sessions/:id/media', method: 'GET', pattern: /^\/sessions\/([^/]+)\/media$/, access: 'session', needsTelegram: true,
+      handle: async ({ id, query, signal }) => {
+        const { chatId, messageId, maxBytes } = parse(mediaQuery, Object.fromEntries(query))
+        return { status: 200, stream: await manager.media(id, chatId, messageId, maxBytes, signal) }
+      },
+    },
   ]
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -201,6 +267,11 @@ export function createBridgeServer(manager: SessionManager, config: BridgeConfig
       return send(res, matching.length > 0 ? { status: 405, body: { error: 'Method not allowed.' } } : { status: 404, body: { error: 'Not found.' } })
     }
 
+    // Lets a long route (media) stop work nobody is waiting for any more. Armed
+    // before the first await, so a caller gone during authorization counts too.
+    const gone = new AbortController()
+    res.once('close', () => { if (!res.writableEnded) gone.abort() })
+
     try {
       const id = route.pattern.exec(path)?.[1] ?? ''
       const bearer = bearerOf(req)
@@ -219,12 +290,14 @@ export function createBridgeServer(manager: SessionManager, config: BridgeConfig
         throw telegramNotConfigured()
       }
 
-      const body = req.method === 'POST' || req.method === 'PUT' ? await readJson(req) : undefined
-      send(res, await route.handle({ id, body, query: url.searchParams }))
+      const body = req.method === 'POST' || req.method === 'PUT' ? await readJson(req, route.maxBody ?? MAX_BODY_BYTES) : undefined
+      const reply = await route.handle({ id, body, query: url.searchParams, signal: gone.signal })
+      if (reply.stream) await sendStream(res, reply.status, reply.stream)
+      else send(res, reply)
     }
     catch (error) {
       if (error instanceof HttpError) {
-        return send(res, { status: error.status, body: { error: error.message, ...(error.code && { code: error.code }) } })
+        return send(res, { status: error.status, body: { ...error.details, error: error.message, ...(error.code && { code: error.code }) } })
       }
       console.error(`[http] ${route.label} failed: ${describeError(error)}`)
       send(res, { status: 500, body: { error: 'Internal error.' } })
@@ -247,17 +320,23 @@ function bearerOf(req: IncomingMessage): string | undefined {
   return match?.[1]
 }
 
+/** `?counts=0` skips counts (wins over `fresh`); `?fresh=counts` reads them now. */
+function countsMode(query: URLSearchParams): CountsMode {
+  if (query.get('counts') === '0') return 'skip'
+  return query.get('fresh') === 'counts' ? 'fresh' : 'cached'
+}
+
 function clampInt(raw: string | null, fallback: number, min: number, max: number): number {
   const value = raw === null ? Number.NaN : Number.parseInt(raw, 10)
   return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
+async function readJson(req: IncomingMessage, maxBytes: number): Promise<unknown> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     size += (chunk as Buffer).length
-    if (size > MAX_BODY_BYTES) throw new HttpError(413, 'Request body too large.')
+    if (size > maxBytes) throw new HttpError(413, 'Request body too large.')
     chunks.push(chunk as Buffer)
   }
   if (size === 0) return {}
@@ -274,6 +353,48 @@ function parse<T>(schema: z.ZodType<T>, body: unknown): T {
   if (result.success) return result.data
   const detail = result.error.issues.map(issue => `${issue.path.join('.') || 'body'}: ${issue.message}`).join('; ')
   throw new HttpError(400, detail)
+}
+
+/**
+ * Write a streamed answer through `pipeline`, which waits on backpressure,
+ * stops when the socket closes, and ends the producer either way (so its
+ * `finally` — the media slot — always runs). The first chunk is pulled before
+ * the headers are written, so a failure to start still answers as JSON; a
+ * failure after it can only destroy the connection, which the caller reads as
+ * a broken download, never a complete one.
+ */
+async function sendStream(res: ServerResponse, status: number, stream: NonNullable<Reply['stream']>): Promise<void> {
+  const iterator = stream.chunks[Symbol.asyncIterator]()
+  let headersOut = false
+  try {
+    const first = await iterator.next()
+    res.writeHead(status, { ...stream.headers, 'cache-control': 'no-store' })
+    headersOut = true
+    const all = (async function* () {
+      if (first.done) return
+      yield first.value
+      for (;;) {
+        const step = await iterator.next()
+        if (step.done) return
+        yield step.value
+      }
+    })()
+    // The producer's own signal bounds delivery too, so a reader that stalls
+    // under backpressure cannot outlive the bridge's deadline.
+    await pipeline(Readable.from(all), res, ...(stream.signal ? [{ signal: stream.signal }] : []))
+  }
+  catch (error) {
+    // Before the headers: an ordinary error answer. After: only the connection
+    // can say the download broke.
+    if (!headersOut) throw error
+    console.error(`[http] stream ended early: ${describeError(error)}`)
+    res.destroy()
+  }
+  finally {
+    // Not awaited: it queues behind a chunk request that may still be pending;
+    // the producer gives its slot back on its own abort.
+    iterator.return?.(undefined).catch(() => {})
+  }
 }
 
 function send(res: ServerResponse, reply: Reply): void {

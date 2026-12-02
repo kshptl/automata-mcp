@@ -32,7 +32,10 @@ export default defineKindTool({
     + 'are not searched unless `includeReactions` is set, which also makes a bare '
     + 'emoji findable. A match you sent is marked `fromMe` and carries no '
     + '`author`; on one you received, `author` is the sender\'s name where the '
-    + 'account knows it, and absent where it does not. @-mentions in the text are '
+    + 'account knows it, and absent where it does not. In a group, a received '
+    + 'match also carries `authorId`, a stable handle for its sender: the same '
+    + 'value is the same person, named or not. It is not a phone number and not '
+    + 'something to send to. @-mentions in the text are '
     + 'shown as names where the account knows them, and left as raw numeric ids '
     + 'where it does not — an id is not a name to guess at. An edited message is matched on its new text and comes '
     + 'back with `editOf`, the id of the message it replaces — which may be a '
@@ -119,6 +122,7 @@ export default defineKindTool({
         id: hit.id,
         fromMe: hit.fromMe,
         author: authorName({ fromMe: hit.fromMe, ...hit.sender }, directory),
+        ...(!hit.fromMe && hit.sender.id && { authorId: hit.sender.id }),
         timestamp: hit.timestamp,
         type: hit.type,
         text: applyMentions(hit.text, hit.mentioned, directory) ?? hit.text,
@@ -202,7 +206,7 @@ async function resolveNames(instance: AppInstance, hits: MessageSearchHit[]): Pr
 
   try {
     const evolution = evolutionClientForInstance(instance)
-    const contacts = await contactDirectory(instance, evolution)
+    const [contacts, fromMessages] = await Promise.all([contactDirectory(instance, evolution), senderNames(instance)])
 
     // Built once and then added to. Calling `mentionDirectory` again for the
     // group pass would re-walk the whole contact table and discard this.
@@ -215,14 +219,27 @@ async function resolveNames(instance: AppInstance, hits: MessageSearchHit[]): Pr
       if (missing) unresolvedByGroup.set(hit.jid, (unresolvedByGroup.get(hit.jid) ?? 0) + missing)
     }
 
-    if (!unresolvedByGroup.size) return directory
+    if (!unresolvedByGroup.size) {
+      // Senders in 1:1 chats, or groups the contacts already covered: gaps only.
+      addSenderNames(directory, fromMessages, hits.flatMap(identitiesOf))
+      return directory
+    }
 
     const chatJids = [...unresolvedByGroup.entries()]
       .sort(([, a], [, b]) => b - a)
       .slice(0, MENTION_GROUP_LOOKUPS)
       .map(([jid]) => jid)
 
-    return await addGroupMembers(directory, { instance, evolution, chatJids })
+    const looked = new Set(chatJids)
+    const needed = hits
+      .filter(hit => looked.has(hit.jid))
+      .flatMap(identitiesOf)
+      .filter(jid => !directory.has(localPartOf(jid)))
+
+    await addGroupMembers(directory, { instance, evolution, chatJids, needed, senderNames: fromMessages })
+    // Hits outside the groups looked up (past the cap, or 1:1) get the same last pass.
+    addSenderNames(directory, fromMessages, hits.flatMap(identitiesOf))
+    return directory
   }
   catch (error) {
     console.error('[search] could not resolve names:', error)
